@@ -1,6 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-const API = 'http://127.0.0.1:8000';
+const API = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+const TOKEN_KEY = 'jobpilot_admin_token';
+let _onUnauthorized: (() => void) | null = null;
+
+const _origFetch = window.fetch.bind(window);
+window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const isApiCall = url.startsWith(API);
+  let nextInit = init;
+  if (isApiCall) {
+    const token = localStorage.getItem(TOKEN_KEY) || '';
+    if (token) {
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+      nextInit = { ...init, headers };
+    }
+  }
+  const res = await _origFetch(input, nextInit);
+  if (isApiCall && res.status === 401 && _onUnauthorized) {
+    _onUnauthorized();
+  }
+  return res;
+};
 
 type Page =
   | 'dashboard'
@@ -209,6 +233,9 @@ const normalizeTab = (tab?: string): Page => {
 };
 
 export default function App() {
+  const [authRequired, setAuthRequired] = useState(false);
+  const [adminInput, setAdminInput] = useState('');
+  const [authError, setAuthError] = useState('');
   const [page, setPage] = useState<Page>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -723,6 +750,61 @@ export default function App() {
     ['automation', 'Automation Control', logs.length || undefined],
     ['profile', 'Profile Settings', undefined],
   ];
+
+  useEffect(() => {
+    _onUnauthorized = () => setAuthRequired(true);
+    return () => {
+      _onUnauthorized = null;
+    };
+  }, []);
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const token = adminInput.trim();
+    if (!token) {
+      setAuthError('Enter your admin password.');
+      return;
+    }
+    setAuthError('');
+    localStorage.setItem(TOKEN_KEY, token);
+    const probe = await _origFetch(`${API}/api/profile`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (probe.status === 401) {
+      localStorage.removeItem(TOKEN_KEY);
+      setAuthError('Invalid admin password.');
+      return;
+    }
+    setAdminInput('');
+    setAuthRequired(false);
+    window.location.reload();
+  };
+
+  if (authRequired) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem' }}>
+        <form onSubmit={handleAdminLogin} className="card" style={{ maxWidth: 380, width: '100%' }}>
+          <div className="brand" style={{ marginBottom: '0.75rem' }}>
+            <span className="brand-dot" />
+            JobPilot AI
+          </div>
+          <p className="subtitle" style={{ marginBottom: '1rem' }}>Enter your admin password to unlock the dashboard.</p>
+          <input
+            type="password"
+            placeholder="Admin password"
+            value={adminInput}
+            onChange={(e) => setAdminInput(e.target.value)}
+            autoFocus
+            style={{ width: '100%', marginBottom: '0.75rem' }}
+          />
+          {authError && <p style={{ color: '#ef4444', marginBottom: '0.75rem', fontSize: '0.9rem' }}>{authError}</p>}
+          <button type="submit" className="btn primary" style={{ width: '100%' }}>
+            Unlock Dashboard
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <>

@@ -1,6 +1,8 @@
 """Application configuration loaded strictly from environment variables."""
 
+import base64
 from functools import lru_cache
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +12,8 @@ class Settings(BaseSettings):
     app_name: str = "JobPilot AI"
     app_env: str = "development"
     database_url: str = "sqlite:///./jobpilot.db"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
+    admin_password: str = ""
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
@@ -24,6 +28,10 @@ class Settings(BaseSettings):
     google_sheets_credentials_path: str = ""
     google_sheet_id: str = ""
 
+    gmail_oauth_b64: str = ""
+    gmail_token_b64: str = ""
+    google_sheets_key_b64: str = ""
+
     score_threshold: float = 7.0
     approval_expiry_hours: int = 24
     dry_run_emails: bool = True
@@ -36,12 +44,31 @@ class Settings(BaseSettings):
     snov_client_secret: str = ""
     snov_monthly_limit: int = 50
     snov_daily_cap: int = 3
+    hunter_api_key: str = ""
+    hunter_monthly_limit: int = 25
+    hunter_daily_cap: int = 3
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+
+def materialize_secret_files(settings: Settings) -> None:
+    """Decode base64-encoded JSON credentials from env vars to disk when not already present."""
+    mappings = [
+        (settings.gmail_oauth_b64, settings.gmail_credentials_path or "gmail-oauth.json"),
+        (settings.gmail_token_b64, "gmail-token.json"),
+        (settings.google_sheets_key_b64, settings.google_sheets_credentials_path or "google-sheets-key.json"),
+    ]
+    for b64_val, target_path in mappings:
+        if not b64_val or not target_path:
+            continue
+        p = Path(target_path)
+        if not p.exists():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(base64.b64decode(b64_val.strip()))
 
 
 @lru_cache

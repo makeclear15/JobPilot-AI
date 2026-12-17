@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from app.db.sqlite_store import SQLiteStore
 from app.models.job import JobOpportunityInput
 from app.models.profile import DEFAULT_PROFILE
+from app.services.hunter_client import HunterClient, HunterQuotaExceeded
 from app.services.snov_client import SnovClient, SnovQuotaExceeded
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -109,6 +110,7 @@ def research_hr_contact(
     published_email: Optional[str] = None,
     store: Optional[SQLiteStore] = None,
     snov_client: Optional[SnovClient] = None,
+    hunter_client: Optional[HunterClient] = None,
     company_domain: str = "",
     use_snov: bool = False,
 ) -> HRContactResult:
@@ -207,6 +209,42 @@ def research_hr_contact(
                     fallback_application_url=job.source_url,
                 )
         except SnovQuotaExceeded:
+            pass
+        except Exception:
+            pass
+
+    # Step 4: Hunter.io Domain Search fallback (strictly gated by use_snov/paid-fallback + known domain + free quota)
+    if use_snov and hunter_client is not None and hunter_client.is_configured and domain:
+        try:
+            candidates = hunter_client.domain_search(domain)
+            for c in candidates:
+                em = (c.get("value") or "").strip()
+                if not _is_valid_hr_email(em):
+                    continue
+                full_name = " ".join(p for p in [c.get("first_name"), c.get("last_name")] if p).strip() or None
+                ver_raw = str((c.get("verification") or {}).get("status") or "").lower()
+                confidence = float(c.get("confidence") or 0) / 100.0
+                is_verified = ver_raw == "valid" or confidence >= 0.85
+                ver_status = ContactVerificationStatus.VERIFIED if is_verified else ContactVerificationStatus.UNVERIFIED
+                return HRContactResult(
+                    contact_id=contact_id,
+                    job_id=job_id,
+                    company=job.company,
+                    company_website=website,
+                    company_domain=domain,
+                    recruiter_name=full_name or "Talent Acquisition Team",
+                    hr_designation=c.get("position") or "Recruiter",
+                    hr_email=em,
+                    contact_source="Hunter.io",
+                    verification_status=ver_status,
+                    contact_confidence=max(confidence, 0.85) if is_verified else max(confidence, 0.5),
+                    evidence_url=f"https://hunter.io/search/{domain}",
+                    research_date=now_iso,
+                    last_verified_date=now_iso if is_verified else None,
+                    can_enter_approval_queue=is_verified,
+                    fallback_application_url=job.source_url,
+                )
+        except HunterQuotaExceeded:
             pass
         except Exception:
             pass

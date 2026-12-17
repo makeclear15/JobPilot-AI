@@ -1,6 +1,7 @@
 """JobPilot AI FastAPI entrypoint."""
 
 import asyncio
+import hmac
 import inspect
 import os
 import sys
@@ -10,13 +11,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ValidationError
 
-from app.core.config import get_settings
-from app.db.sqlite_store import SQLiteStore
+from app.core.config import get_settings, materialize_secret_files
+from app.db.factory import StoreType, create_store
 from app.models.job import EligibilityDecision, EligibilityResult, JobOpportunityInput, ScoringResult
 from app.models.profile import CandidateProfile, apply_profile_updates, get_active_profile
 from app.services import approval_service
@@ -34,11 +35,12 @@ from app.services.gmail_service import send_approved_email
 from app.services.hr_research import HRContactResult, research_hr_contact
 from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from_linkedin_post
 from app.services.sheets_tracker import GoogleSheetsTracker
+from app.services.hunter_client import HunterClient
 from app.services.snov_client import SnovClient
 
 settings = get_settings()
-db_path = settings.database_url.replace("sqlite:///", "") if settings.database_url.startswith("sqlite:///") else "jobpilot.db"
-store = SQLiteStore(db_path=db_path)
+materialize_secret_files(settings)
+store: StoreType = create_store(settings.database_url)
 
 # Hydrate live in-memory profile from SQLite if previously saved
 _persisted_profile = store.load_profile()
@@ -180,15 +182,29 @@ async def lifespan(_app: FastAPI):
             task.cancel()
 
 
+_cors_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+
 app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def admin_auth_middleware(request: Request, call_next):
+    expected = settings.admin_password.strip()
+    if (
+        expected
+        and request.method != "OPTIONS"
+        and request.url.path.startswith("/api/")
+    ):
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token or not hmac.compare_digest(token, expected):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5174",
-    ],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -360,6 +376,7 @@ def intake_and_persist_job(job: JobOpportunityInput):
                 job,
                 store=store,
                 snov_client=_get_snov_client(),
+                hunter_client=_get_hunter_client(),
                 use_snov=bool(scoring and scoring.match_score >= 8.0),
             )
             hr_record = _hr_to_record(hr_contact)
@@ -385,6 +402,15 @@ def _get_snov_client() -> SnovClient:
         store=store,
         monthly_limit=settings.snov_monthly_limit,
         daily_cap=settings.snov_daily_cap,
+    )
+
+
+def _get_hunter_client() -> HunterClient:
+    return HunterClient(
+        api_key=settings.hunter_api_key,
+        store=store,
+        monthly_limit=settings.hunter_monthly_limit,
+        daily_cap=settings.hunter_daily_cap,
     )
 
 
@@ -455,6 +481,7 @@ def find_hr_for_job(job_id: str, req: FindHRRequest | None = None):
         job_input,
         store=store,
         snov_client=_get_snov_client(),
+        hunter_client=_get_hunter_client(),
         company_domain=req.company_domain if req else "",
         use_snov=req.use_snov if req else True,
     )
@@ -473,9 +500,13 @@ def verify_hr_contact(contact_id: str):
     if not c.get("hr_email"):
         raise HTTPException(status_code=400, detail="No HR email to verify.")
     snov = _get_snov_client()
-    if not snov.is_configured:
-        raise HTTPException(status_code=400, detail="Snov.io credentials not configured.")
-    res = snov.verify_email(c["hr_email"])
+    hunter = _get_hunter_client()
+    if snov.is_configured:
+        res = snov.verify_email(c["hr_email"])
+    elif hunter.is_configured:
+        res = hunter.verify_email(c["hr_email"])
+    else:
+        raise HTTPException(status_code=400, detail="Neither Snov.io nor Hunter.io credentials are configured.")
     updated = store.update_hr_contact(
         contact_id,
         {
@@ -517,6 +548,12 @@ def remove_watchlist(item_id: int) -> Dict[str, Any]:
 def get_snov_usage() -> Dict[str, Any]:
     snov = _get_snov_client()
     return {"configured": snov.is_configured, **snov.remaining_quota()}
+
+
+@app.get("/api/hunter/usage")
+def get_hunter_usage() -> Dict[str, Any]:
+    hunter = _get_hunter_client()
+    return {"configured": hunter.is_configured, **hunter.remaining_quota()}
 
 
 @app.get("/api/approvals")
