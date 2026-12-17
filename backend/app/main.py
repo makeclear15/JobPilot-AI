@@ -1,0 +1,986 @@
+"""JobPilot AI FastAPI entrypoint."""
+
+import asyncio
+import inspect
+import os
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, ValidationError
+
+from app.core.config import get_settings
+from app.db.sqlite_store import SQLiteStore
+from app.models.job import EligibilityDecision, EligibilityResult, JobOpportunityInput, ScoringResult
+from app.models.profile import CandidateProfile, apply_profile_updates, get_active_profile
+from app.services import approval_service
+from app.services.approval_service import (
+    build_approval_expiry_iso,
+    build_telegram_approval_card,
+    poll_telegram_callbacks_once,
+)
+from app.services.discovery_engine import DiscoveryRunReport, build_default_sources, run_discovery_cycle
+from app.services.eligibility_engine import evaluate_eligibility
+from app.services.email_generator import generate_application_email
+from app.services.fingerprint import compute_cross_portal_key
+from app.services.gemini_matcher import evaluate_with_gemini_and_retry
+from app.services.gmail_service import send_approved_email
+from app.services.hr_research import HRContactResult, research_hr_contact
+from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from_linkedin_post
+from app.services.sheets_tracker import GoogleSheetsTracker
+from app.services.snov_client import SnovClient
+
+settings = get_settings()
+db_path = settings.database_url.replace("sqlite:///", "") if settings.database_url.startswith("sqlite:///") else "jobpilot.db"
+store = SQLiteStore(db_path=db_path)
+
+# Hydrate live in-memory profile from SQLite if previously saved
+_persisted_profile = store.load_profile()
+if _persisted_profile:
+    try:
+        apply_profile_updates(_persisted_profile)
+    except Exception:
+        pass
+
+sheets_tracker = GoogleSheetsTracker(
+    credentials_path=settings.google_sheets_credentials_path,
+    sheet_id=settings.google_sheet_id,
+)
+
+_telegram_offset = 0
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
+def _sync_approval_to_sheets(job_id: str) -> None:
+    saved = store.get_email_approval(job_id)
+    if saved:
+        sheets_tracker.upsert_email_approval(saved)
+
+
+def _sync_application_tracking(job_id: str, email_status: str, application_status: str) -> Optional[Dict[str, Any]]:
+    job_row = store.get_job(job_id)
+    if not job_row:
+        return None
+    record = {
+        "job_id": job_id,
+        "company": job_row["company"],
+        "job_title": job_row["job_title"],
+        "job_source": job_row["job_source"],
+        "application_date": _utc_now_iso(),
+        "email_status": email_status,
+        "application_status": application_status,
+        "interview_status": "Pending",
+    }
+    saved = store.upsert_application_tracking(record)
+    sheets_tracker.upsert_application_tracking(saved)
+    return saved
+
+
+def _sync_telegram_outcomes_to_sheets(outcomes: List[Dict[str, Any]]) -> None:
+    for item in outcomes or []:
+        job_id = item.get("job_id")
+        if not job_id:
+            continue
+        _sync_approval_to_sheets(job_id)
+        approval = store.get_email_approval(job_id)
+        if approval and approval.get("gmail_message_id"):
+            _sync_application_tracking(job_id, email_status="Sent", application_status="Applied")
+
+
+def _enrich_jobs(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    hr_by_job: Dict[str, Dict[str, Any]] = {}
+    for contact in store.list_hr_contacts():
+        jid = contact.get("job_id")
+        if jid and jid not in hr_by_job:
+            hr_by_job[jid] = contact
+
+    approvals_by_job: Dict[str, Dict[str, Any]] = {
+        a["job_id"]: a for a in store.list_email_approvals() if a.get("job_id")
+    }
+
+    enriched: List[Dict[str, Any]] = []
+    for job in jobs:
+        jid = job["job_id"]
+        hr = hr_by_job.get(jid)
+        has_hr = bool(hr and hr.get("verification_status") == "Verified" and hr.get("hr_email"))
+        appr = approvals_by_job.get(jid)
+        item = dict(job)
+        item["action_performed"] = item.get("action_performed") or "New"
+        item["apply_status"] = item.get("apply_status") or "Not Applied"
+        item["has_hr_contact"] = has_hr
+        item["hr_email"] = hr.get("hr_email") if has_hr else None
+        item["recruiter_name"] = hr.get("recruiter_name") if hr else None
+        item["verification_status"] = hr.get("verification_status") if hr else None
+        item["approval_status"] = appr.get("approval_status") if appr else None
+        item["email_subject"] = appr.get("email_subject") if appr else None
+        item["email_body"] = appr.get("email_body") if appr else None
+        item["recipient"] = appr.get("recipient") if appr else None
+        item["cover_letter_text"] = appr.get("cover_letter_text") if appr else None
+        item["cover_letter_path"] = appr.get("cover_letter_path") if appr else None
+        enriched.append(item)
+    return enriched
+
+
+async def _telegram_poll_loop() -> None:
+    global _telegram_offset
+    while True:
+        try:
+            _telegram_offset, outcomes = await asyncio.to_thread(
+                _call_with_supported_kwargs,
+                poll_telegram_callbacks_once,
+                store,
+                bot_token=settings.telegram_bot_token,
+                chat_id=settings.telegram_chat_id,
+                offset=_telegram_offset,
+                dry_run=settings.dry_run_emails,
+                gmail_credentials_path=settings.gmail_credentials_path,
+                gemini_api_key=settings.gemini_api_key,
+                gemini_model=settings.gemini_model,
+                resume_pdf_path=settings.resume_pdf_path,
+                sheets_tracker=sheets_tracker,
+            )
+            if outcomes:
+                _sync_telegram_outcomes_to_sheets(outcomes)
+        except Exception:
+            pass
+        await asyncio.sleep(5)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = None
+    if (
+        settings.telegram_bot_token
+        and settings.telegram_chat_id
+        and "pytest" not in sys.modules
+    ):
+        task = asyncio.create_task(_telegram_poll_loop())
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+
+
+app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class EvaluationResponse(BaseModel):
+    eligibility: EligibilityResult
+    scoring: ScoringResult | None = None
+
+
+class IntakeResponse(BaseModel):
+    job_id: str
+    storage_action: str
+    sources_count: int
+    eligibility: EligibilityResult
+    scoring: ScoringResult | None = None
+    scoring_mode: str | None = None
+    hr_contact: HRContactResult | None = None
+    sheets_sync: Dict[str, Any] | None = None
+
+
+class EditEmailRequest(BaseModel):
+    recipient: str
+    subject: str
+    body: str
+    cover_letter: Optional[str] = None
+
+
+class ApplyStatusRequest(BaseModel):
+    status: str
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "app": settings.app_name,
+        "env": settings.app_env,
+        "dry_run_emails": settings.dry_run_emails,
+        "gemini_configured": bool(settings.gemini_api_key),
+        "storage": "sqlite",
+        "sheets_mode": "live" if sheets_tracker.is_live else "mock",
+    }
+
+
+@app.get("/api/profile")
+def get_profile() -> Dict[str, Any]:
+    return {
+        **get_active_profile().model_dump(),
+        "resume_pdf_path": settings.resume_pdf_path,
+    }
+
+
+@app.put("/api/profile")
+def update_profile(payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        updated = apply_profile_updates(payload)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    store.save_profile(updated.model_dump())
+    return {
+        **updated.model_dump(),
+        "resume_pdf_path": settings.resume_pdf_path,
+    }
+
+
+@app.post("/api/profile/resume")
+async def upload_resume_pdf(file: UploadFile = File(...)) -> Dict[str, Any]:
+    filename = file.filename or ""
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only .pdf resume files are supported.")
+    content = await file.read()
+    if not content or not content.lstrip().startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Uploaded file is empty or not a valid PDF.")
+
+    dest_path = Path("resumes") / "Dinesh_Palani_Resume.pdf"
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_bytes(content)
+
+    resolved_str = str(dest_path)
+    settings.resume_pdf_path = resolved_str
+    os.environ["RESUME_PDF_PATH"] = resolved_str
+    return {
+        "status": "ok",
+        "resume_pdf_path": resolved_str,
+        "filename": "Dinesh_Palani_Resume.pdf",
+    }
+
+
+@app.post("/api/jobs/evaluate", response_model=EvaluationResponse)
+def evaluate_job(job: JobOpportunityInput):
+    profile = get_active_profile()
+    eligibility = evaluate_eligibility(job, profile)
+    scoring = None
+    if eligibility.decision in (EligibilityDecision.ACCEPT, EligibilityDecision.REVIEW):
+        scoring, _, _ = evaluate_with_gemini_and_retry(
+            job,
+            profile,
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            threshold=settings.score_threshold,
+            groq_api_key=settings.groq_api_key,
+            groq_model=settings.groq_model,
+        )
+    return EvaluationResponse(eligibility=eligibility, scoring=scoring)
+
+
+@app.post("/api/jobs/intake", response_model=IntakeResponse)
+def intake_and_persist_job(job: JobOpportunityInput):
+    """Shared pipeline: evaluate, deduplicate-skip, score, merge in SQLite, research HR, and sync to Sheets."""
+    profile = get_active_profile()
+    eligibility = evaluate_eligibility(job, profile)
+    cross_key = compute_cross_portal_key(job.company, job.job_title)
+    existing = store.find_existing_job(eligibility.fingerprint, cross_key)
+
+    scoring = None
+    scoring_mode = "duplicate_skipped" if existing else None
+    if not existing and eligibility.decision in (EligibilityDecision.ACCEPT, EligibilityDecision.REVIEW):
+        scoring, scoring_mode, _ = evaluate_with_gemini_and_retry(
+            job,
+            profile,
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            threshold=settings.score_threshold,
+            groq_api_key=settings.groq_api_key,
+            groq_model=settings.groq_model,
+        )
+
+    job_id = job.job_id or f"JOB-{uuid.uuid4().hex[:8].upper()}"
+    created_iso = _utc_now_iso()
+    record = {
+        "job_id": job_id,
+        "fingerprint": eligibility.fingerprint,
+        "cross_portal_key": compute_cross_portal_key(job.company, job.job_title),
+        "company": job.company,
+        "job_title": job.job_title,
+        "job_description": job.job_description,
+        "job_location": job.job_location,
+        "experience_required": job.experience_text or (
+            f"{job.min_experience_years}-{job.max_experience_years} yrs"
+            if job.min_experience_years is not None
+            else ""
+        ),
+        "salary_range": (
+            f"{job.salary_min_lpa}-{job.salary_max_lpa} LPA"
+            if job.salary_min_lpa is not None
+            else ""
+        ),
+        "job_source": job.job_source,
+        "source_url": job.source_url,
+        "posted_date": job.posted_at.isoformat() if job.posted_at else "",
+        "match_score": scoring.match_score if scoring else None,
+        "confidence_score": scoring.confidence_score if scoring else None,
+        "ai_explanation": "; ".join(scoring.reasons_for_recommendation) if scoring else "; ".join(eligibility.reasons),
+        "eligibility_status": eligibility.decision.value,
+        "job_processing_status": "READY_FOR_HR_RESEARCH" if (scoring and scoring.proceed_to_hr_research) else "FILTERED",
+        "created_date": created_iso,
+    }
+    storage_res = store.upsert_job_opportunity(record)
+    sheets_res = None
+    hr_contact = None
+    if storage_res["action"] == "inserted":
+        sheets_res = sheets_tracker.upsert_job_opportunity(record)
+        if eligibility.decision != EligibilityDecision.REJECT and (
+            (scoring and scoring.proceed_to_hr_research) or "@" in job.job_description
+        ):
+            hr_contact = research_hr_contact(
+                storage_res["job_id"],
+                job,
+                store=store,
+                snov_client=_get_snov_client(),
+                use_snov=bool(scoring and scoring.match_score >= 8.0),
+            )
+            hr_record = _hr_to_record(hr_contact)
+            store.save_hr_contact(hr_record)
+            sheets_tracker.upsert_hr_contact(hr_record)
+
+    return IntakeResponse(
+        job_id=storage_res["job_id"],
+        storage_action=storage_res["action"],
+        sources_count=storage_res["sources_count"],
+        eligibility=eligibility,
+        scoring=scoring,
+        scoring_mode=scoring_mode,
+        hr_contact=hr_contact,
+        sheets_sync=sheets_res,
+    )
+
+
+def _get_snov_client() -> SnovClient:
+    return SnovClient(
+        client_id=settings.snov_client_id,
+        client_secret=settings.snov_client_secret,
+        store=store,
+        monthly_limit=settings.snov_monthly_limit,
+        daily_cap=settings.snov_daily_cap,
+    )
+
+
+def _hr_to_record(hr: HRContactResult) -> Dict[str, Any]:
+    return {
+        "contact_id": hr.contact_id,
+        "job_id": hr.job_id,
+        "company": hr.company,
+        "company_website": hr.company_website,
+        "company_domain": hr.company_domain,
+        "recruiter_name": hr.recruiter_name,
+        "hr_designation": hr.hr_designation,
+        "hr_email": hr.hr_email,
+        "linkedin_profile": hr.linkedin_profile,
+        "contact_source": hr.contact_source,
+        "verification_status": hr.verification_status.value,
+        "contact_confidence": hr.contact_confidence,
+        "evidence_url": hr.evidence_url,
+        "research_date": hr.research_date,
+        "last_verified_date": hr.last_verified_date,
+        "outreach_status": hr.outreach_status,
+    }
+
+
+@app.get("/api/hr/contacts")
+def list_hr_contacts() -> List[Dict[str, Any]]:
+    return store.list_hr_contacts()
+
+
+class FindHRRequest(BaseModel):
+    company_domain: str = ""
+    use_snov: bool = True
+
+
+class UpdateHRRequest(BaseModel):
+    recruiter_name: str | None = None
+    hr_designation: str | None = None
+    hr_email: str | None = None
+    linkedin_profile: str | None = None
+    company_website: str | None = None
+    company_domain: str | None = None
+    verification_status: str | None = None
+
+
+class WatchlistRequest(BaseModel):
+    company_name: str
+    ats_type: str
+    board_slug: str
+    company_domain: str = ""
+
+
+@app.post("/api/hr/find/{job_id}")
+def find_hr_for_job(job_id: str, req: FindHRRequest | None = None):
+    job_row = store.get_job(job_id)
+    if not job_row:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    job_input = JobOpportunityInput(
+        job_id=job_id,
+        company=job_row["company"],
+        job_title=job_row["job_title"],
+        job_description=job_row["job_description"],
+        job_location=job_row.get("job_location"),
+        job_source=job_row["job_source"],
+        source_url=job_row["source_url"],
+    )
+    hr = research_hr_contact(
+        job_id,
+        job_input,
+        store=store,
+        snov_client=_get_snov_client(),
+        company_domain=req.company_domain if req else "",
+        use_snov=req.use_snov if req else True,
+    )
+    hr_rec = _hr_to_record(hr)
+    store.save_hr_contact(hr_rec)
+    sheets_tracker.upsert_hr_contact(hr_rec)
+    return hr_rec
+
+
+@app.post("/api/hr/verify/{contact_id}")
+def verify_hr_contact(contact_id: str):
+    contacts = [c for c in store.list_hr_contacts() if c.get("contact_id") == contact_id or c.get("job_id") == contact_id]
+    if not contacts:
+        raise HTTPException(status_code=404, detail="HR contact not found.")
+    c = contacts[0]
+    if not c.get("hr_email"):
+        raise HTTPException(status_code=400, detail="No HR email to verify.")
+    snov = _get_snov_client()
+    if not snov.is_configured:
+        raise HTTPException(status_code=400, detail="Snov.io credentials not configured.")
+    res = snov.verify_email(c["hr_email"])
+    updated = store.update_hr_contact(
+        contact_id,
+        {
+            "verification_status": res["status"],
+            "contact_confidence": res["confidence"],
+            "last_verified_date": _utc_now_iso(),
+        },
+    )
+    if updated:
+        sheets_tracker.upsert_hr_contact(updated)
+    return updated
+
+
+@app.put("/api/hr/{contact_id}")
+def edit_hr_contact(contact_id: str, req: UpdateHRRequest):
+    updated = store.update_hr_contact(contact_id, req.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="HR contact not found.")
+    sheets_tracker.upsert_hr_contact(updated)
+    return updated
+
+
+@app.get("/api/watchlist")
+def get_watchlist() -> List[Dict[str, Any]]:
+    return store.list_watchlist()
+
+
+@app.post("/api/watchlist")
+def add_watchlist(req: WatchlistRequest) -> Dict[str, Any]:
+    return store.add_watchlist_item(req.company_name, req.ats_type, req.board_slug, req.company_domain)
+
+
+@app.delete("/api/watchlist/{item_id}")
+def remove_watchlist(item_id: int) -> Dict[str, Any]:
+    return {"deleted": store.delete_watchlist_item(item_id)}
+
+
+@app.get("/api/snov/usage")
+def get_snov_usage() -> Dict[str, Any]:
+    snov = _get_snov_client()
+    return {"configured": snov.is_configured, **snov.remaining_quota()}
+
+
+@app.get("/api/approvals")
+def list_approvals() -> List[Dict[str, Any]]:
+    jobs_by_id = {j["job_id"]: j for j in store.list_jobs()}
+    approvals = store.list_email_approvals()
+    enriched: List[Dict[str, Any]] = []
+    for item in approvals:
+        row = dict(item)
+        job = jobs_by_id.get(row.get("job_id", ""))
+        if job:
+            row["company"] = job.get("company")
+            row["job_title"] = job.get("job_title")
+            row["job_source"] = job.get("job_source")
+            row["source_url"] = job.get("source_url")
+            row["match_score"] = job.get("match_score")
+        enriched.append(row)
+    return enriched
+
+
+@app.post("/api/approvals/{job_id}/draft")
+def create_approval_draft(job_id: str):
+    """Generate personalized email draft + cover letter ONLY if HR contact is Verified."""
+    job_row = store.get_job(job_id)
+    if not job_row:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    contacts = [c for c in store.list_hr_contacts() if c["job_id"] == job_id]
+    if not contacts or contacts[0]["verification_status"] != "Verified" or not contacts[0].get("hr_email"):
+        raise HTTPException(status_code=400, detail="Verified HR contact required before entering approval queue.")
+
+    profile = get_active_profile()
+    job_input = JobOpportunityInput(
+        job_id=job_id,
+        company=job_row["company"],
+        job_title=job_row["job_title"],
+        job_description=job_row["job_description"],
+        job_location=job_row.get("job_location"),
+        job_source=job_row["job_source"],
+        source_url=job_row["source_url"],
+    )
+    scoring, _, _ = evaluate_with_gemini_and_retry(
+        job_input,
+        profile,
+        api_key=settings.gemini_api_key,
+        model=settings.gemini_model,
+        threshold=settings.score_threshold,
+    )
+    draft = _call_with_supported_kwargs(
+        generate_application_email,
+        job_id,
+        job_input,
+        scoring,
+        contacts[0]["hr_email"],
+        profile,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
+    )
+    expiry = build_approval_expiry_iso(settings.approval_expiry_hours)
+    attachment_path = settings.resume_pdf_path or draft.recommended_resume_version
+    cover_letter_text = getattr(draft, "cover_letter", "") or ""
+    cover_letter_path = getattr(draft, "cover_letter_pdf_path", "") or ""
+    res = store.save_email_draft(
+        job_id=job_id,
+        recipient=draft.recipient,
+        subject=draft.subject,
+        body=draft.body,
+        attachment_version=attachment_path,
+        approval_expiry=expiry,
+        cover_letter_text=cover_letter_text,
+        cover_letter_path=cover_letter_path,
+    )
+    saved = store.get_email_approval(job_id)
+    _sync_approval_to_sheets(job_id)
+    card = build_telegram_approval_card(
+        job_id,
+        job_row,
+        contacts[0],
+        saved or {},
+        settings.telegram_bot_token,
+        settings.telegram_chat_id,
+        deliver_live=bool(settings.telegram_bot_token and settings.telegram_chat_id),
+    )
+    return {"draft": res, "telegram_card": card.model_dump(), "approval": saved}
+
+
+@app.put("/api/approvals/{job_id}/edit")
+def edit_approval_draft(job_id: str, req: EditEmailRequest):
+    """Editing an approved email resets approval_status to PENDING."""
+    existing = store.get_email_approval(job_id) or {}
+    res = store.save_email_draft(
+        job_id=job_id,
+        recipient=req.recipient,
+        subject=req.subject,
+        body=req.body,
+        attachment_version=settings.resume_pdf_path or existing.get("attachment_version", ""),
+        approval_expiry=build_approval_expiry_iso(settings.approval_expiry_hours),
+        cover_letter_text=req.cover_letter if req.cover_letter is not None else existing.get("cover_letter_text", ""),
+        cover_letter_path=existing.get("cover_letter_path", ""),
+    )
+    _sync_approval_to_sheets(job_id)
+    return res
+
+
+@app.post("/api/approvals/{job_id}/approve")
+def approve_draft(job_id: str):
+    res = store.approve_email(job_id)
+    _sync_approval_to_sheets(job_id)
+    return res
+
+
+@app.post("/api/approvals/{job_id}/reject")
+def reject_draft(job_id: str):
+    res = store.reject_email(job_id)
+    _sync_approval_to_sheets(job_id)
+    return res
+
+
+@app.post("/api/approvals/{job_id}/send")
+def send_draft(job_id: str):
+    saved_before = store.get_email_approval(job_id) or {}
+    attachments = [p for p in [settings.resume_pdf_path, saved_before.get("cover_letter_path")] if p]
+    res = _call_with_supported_kwargs(
+        send_approved_email,
+        store,
+        job_id,
+        dry_run=settings.dry_run_emails,
+        credentials_path=settings.gmail_credentials_path,
+        attachment_paths=attachments or None,
+    )
+    _sync_approval_to_sheets(job_id)
+    saved_after = store.get_email_approval(job_id)
+    if saved_after and saved_after.get("gmail_message_id"):
+        _sync_application_tracking(job_id, email_status="Sent", application_status="Applied")
+    return res
+
+
+@app.post("/api/telegram/poll")
+def poll_telegram_updates():
+    """Fetch pending Telegram inline-button clicks (APPROVE AND SEND / REJECT / EDIT / SAVE)."""
+    global _telegram_offset
+    _telegram_offset, outcomes = _call_with_supported_kwargs(
+        poll_telegram_callbacks_once,
+        store,
+        bot_token=settings.telegram_bot_token,
+        chat_id=settings.telegram_chat_id,
+        offset=_telegram_offset,
+        dry_run=settings.dry_run_emails,
+        gmail_credentials_path=settings.gmail_credentials_path,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
+        resume_pdf_path=settings.resume_pdf_path,
+        sheets_tracker=sheets_tracker,
+    )
+    if outcomes:
+        _sync_telegram_outcomes_to_sheets(outcomes)
+    return {"processed": len(outcomes), "outcomes": outcomes}
+
+
+@app.get("/api/reports/daily")
+def get_daily_report() -> Dict[str, Any]:
+    """Compute live daily monitoring summary & dashboard analytics from SQLite."""
+    jobs = store.list_jobs()
+    contacts = store.list_hr_contacts()
+    approvals = store.list_email_approvals()
+    logs = store.list_automation_logs()
+
+    eligible = [j for j in jobs if j["eligibility_status"] in ("ACCEPT", "REVIEW")]
+    above_7 = [j for j in eligible if (j.get("match_score") or 0) > settings.score_threshold]
+    verified_hr = [c for c in contacts if c["verification_status"] == "Verified"]
+    unverified_hr = [c for c in contacts if c["verification_status"] in ("Unverified", "Partially verified")]
+    not_found_hr = [c for c in contacts if c["verification_status"] in ("Not found", "Not Found", "Invalid")]
+    hr_found_with_email = [c for c in contacts if c.get("hr_email")]
+    discovery_rate = round((len(hr_found_with_email) / len(above_7) * 100.0), 1) if above_7 else 0.0
+    pending_approvals = [a for a in approvals if a["approval_status"] == "PENDING"]
+    sent_emails = [a for a in approvals if a.get("gmail_message_id")]
+    failed_ops = [a for a in approvals if a["approval_status"] == "SEND_FAILED_LOCKED"]
+
+    sent_job_ids = {a["job_id"] for a in sent_emails}
+    applied_job_ids = {
+        j["job_id"]
+        for j in jobs
+        if (j.get("apply_status") or "Not Applied") in ("Apply button clicked", "Applied")
+    } | sent_job_ids
+
+    source_breakdown: Dict[str, int] = {}
+    for j in jobs:
+        src = j.get("job_source") or "Unknown"
+        source_breakdown[src] = source_breakdown.get(src, 0) + 1
+
+    recent_activity: List[Dict[str, Any]] = []
+    for j in jobs[:5]:
+        recent_activity.append(
+            {
+                "type": "job",
+                "title": f"{j.get('job_title', '')} - {j.get('company', '')}",
+                "detail": f"Score: {j.get('match_score') if j.get('match_score') is not None else 'N/A'} | {j.get('eligibility_status', '')}",
+                "timestamp": j.get("created_date") or "",
+                "tab": "discovery",
+                "job_id": j.get("job_id"),
+            }
+        )
+    for a in approvals[:5]:
+        recent_activity.append(
+            {
+                "type": "approval",
+                "title": f"Email {a.get('approval_status', 'PENDING')} ({a.get('recipient', '')})",
+                "detail": a.get("email_subject", ""),
+                "timestamp": a.get("sent_timestamp") or a.get("approval_timestamp") or a.get("created_at") or "",
+                "tab": "approvals",
+                "job_id": a.get("job_id"),
+            }
+        )
+    for log in logs[:5]:
+        recent_activity.append(
+            {
+                "type": "automation",
+                "title": f"Run {log.get('execution_id', '')}",
+                "detail": log.get("execution_status", ""),
+                "timestamp": log.get("start_time") or "",
+                "tab": "automation",
+                "job_id": None,
+            }
+        )
+    recent_activity.sort(key=lambda x: x.get("timestamp") or "", reverse=True)
+
+    return {
+        "jobs_discovered": len(jobs),
+        "jobs_eligible": len(eligible),
+        "jobs_rejected": len([j for j in jobs if j["eligibility_status"] == "REJECT"]),
+        "jobs_above_7": len(above_7),
+        "verified_hr_contacts": len(verified_hr),
+        "hr_contacts_found": len(hr_found_with_email),
+        "unverified_hr_emails": len(unverified_hr),
+        "hr_contacts_not_found": len(not_found_hr),
+        "contact_discovery_success_rate": discovery_rate,
+        "pending_approvals": len(pending_approvals),
+        "emails_approved_and_sent": len(sent_emails),
+        "failed_operations": len(failed_ops),
+        "automation_runs": len(logs),
+        "jobs_applied": len(applied_job_ids),
+        "source_breakdown": source_breakdown,
+        "recent_activity": recent_activity[:10],
+    }
+
+
+@app.get("/api/jobs")
+def list_persisted_jobs() -> List[Dict[str, Any]]:
+    return _enrich_jobs(store.list_jobs())
+
+
+@app.post("/api/jobs/{job_id}/viewed")
+def mark_job_viewed(job_id: str) -> Dict[str, Any]:
+    res = store.mark_job_viewed(job_id)
+    if res.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return res
+
+
+@app.post("/api/jobs/{job_id}/apply-status")
+def update_job_apply_status(job_id: str, req: ApplyStatusRequest) -> Dict[str, Any]:
+    try:
+        res = store.update_apply_status(job_id, req.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    if req.status in ("Apply button clicked", "Applied", "Rejected"):
+        approval = store.get_email_approval(job_id)
+        email_status = "Sent" if (approval and approval.get("gmail_message_id")) else "Not Sent"
+        _sync_application_tracking(job_id, email_status=email_status, application_status=req.status)
+    return res
+
+
+@app.get("/api/apply-links")
+def list_apply_links(hr_filter: str = Query(default="all")) -> List[Dict[str, Any]]:
+    eligible_jobs = [
+        j for j in store.list_jobs() if j.get("eligibility_status") in ("ACCEPT", "REVIEW")
+    ]
+    enriched = _enrich_jobs(eligible_jobs)
+    normalized_filter = hr_filter.strip().lower()
+    if normalized_filter == "no_hr":
+        enriched = [j for j in enriched if not j["has_hr_contact"]]
+    elif normalized_filter == "with_hr":
+        enriched = [j for j in enriched if j["has_hr_contact"]]
+
+    enriched.sort(
+        key=lambda j: (
+            j.get("match_score") is not None,
+            float(j.get("match_score") or 0.0),
+            j.get("created_date") or "",
+        ),
+        reverse=True,
+    )
+    return enriched
+
+
+@app.get("/api/applications")
+def list_applications() -> List[Dict[str, Any]]:
+    return store.list_application_tracking()
+
+
+@app.post("/api/linkedin/intake")
+def intake_linkedin_post(req: LinkedInPostIntakeRequest):
+    """Permitted manual LinkedIn post URL intake routed through the shared engine."""
+    try:
+        extracted = extract_from_linkedin_post(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    result = intake_and_persist_job(extracted.job_input).model_dump()
+    result["published_hr_email"] = extracted.published_hr_email
+    return result
+
+
+_automation_status: Dict[str, Any] = {
+    "is_running": False,
+    "started_at": None,
+    "workflow_name": None,
+}
+
+
+def _send_telegram_status_ping(message: str) -> None:
+    if not settings.telegram_bot_token or not settings.telegram_chat_id or "pytest" in sys.modules:
+        return
+    try:
+        import httpx
+        httpx.post(
+            f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
+            json={"chat_id": settings.telegram_chat_id, "text": message},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+@app.get("/api/discovery/status")
+def get_discovery_status() -> Dict[str, Any]:
+    return _automation_status
+
+
+@app.post("/api/discovery/run", response_model=DiscoveryRunReport)
+def trigger_discovery_run(use_mock_feeds: bool = False):
+    """Run one rolling 24h multi-source discovery cycle (scheduled every 4 hours)."""
+    run_id = f"RUN-{uuid.uuid4().hex[:8].upper()}"
+    _automation_status["is_running"] = True
+    _automation_status["started_at"] = datetime.now(timezone.utc).isoformat()
+    _automation_status["workflow_name"] = "automation_2_multi_source_discovery"
+    _send_telegram_status_ping("JobPilot AI Automation Started")
+
+    try:
+        before_ids = {j["job_id"] for j in store.list_jobs()}
+        sources = build_default_sources(
+            use_mock_feeds=use_mock_feeds,
+            gmail_credentials_path=settings.gmail_credentials_path,
+            adzuna_app_id=settings.adzuna_app_id,
+            adzuna_app_key=settings.adzuna_app_key,
+            jooble_api_key=settings.jooble_api_key,
+            jooble_country=settings.jooble_country,
+            watchlist=store.list_watchlist(only_enabled=True),
+        )
+        report = run_discovery_cycle(sources, intake_and_persist_job, run_id=run_id)
+    finally:
+        _automation_status["is_running"] = False
+        _automation_status["started_at"] = None
+        _automation_status["workflow_name"] = None
+        _send_telegram_status_ping("JobPilot AI Automation Stopped")
+    exec_status = "COMPLETED" if not report.inaccessible_sources else "COMPLETED_WITH_WARNINGS"
+    err_details = f"{len(report.inaccessible_sources)} inaccessible sources" if report.inaccessible_sources else ""
+    store.log_automation_run(
+        execution_id=run_id,
+        workflow_name="automation_2_multi_source_discovery",
+        start_time=report.started_at,
+        end_time=report.finished_at,
+        execution_status=exec_status,
+        error_details=err_details,
+    )
+    sheets_tracker.append_automation_log(
+        {
+            "execution_id": run_id,
+            "workflow_name": "automation_2_multi_source_discovery",
+            "start_time": report.started_at,
+            "end_time": report.finished_at,
+            "execution_status": exec_status,
+            "error_details": err_details,
+            "retry_count": 0,
+            "workflow_version": "1.0",
+        }
+    )
+
+    daily = get_daily_report()
+    report_msg = (
+        f"JobPilot AI – Run & Daily Report ({run_id})\n"
+        f"- Jobs fetched: {report.jobs_fetched} (New: {report.jobs_inserted} | Duplicates: {report.jobs_merged})\n"
+        f"- Rejected this run: {report.jobs_rejected} | Score > 7.0: {report.jobs_above_threshold}\n"
+        f"- Total discovered: {daily['jobs_discovered']} | Eligible: {daily['jobs_eligible']}\n"
+        f"- Verified HR contacts: {daily['verified_hr_contacts']} | Pending approvals: {daily['pending_approvals']}\n"
+        f"- Emails approved & sent: {daily['emails_approved_and_sent']} | Failed: {daily['failed_operations']}"
+    )
+    _send_telegram_status_ping(report_msg)
+
+    send_summary_fn = getattr(approval_service, "send_matching_jobs_summary", None)
+    if send_summary_fn is not None:
+        new_matches = [
+            j
+            for j in _enrich_jobs(store.list_jobs())
+            if j["job_id"] not in before_ids
+            and j.get("eligibility_status") in ("ACCEPT", "REVIEW")
+            and (j.get("match_score") or 0) > settings.score_threshold
+        ]
+        if new_matches:
+            _call_with_supported_kwargs(
+                send_summary_fn,
+                new_matches,
+                bot_token=settings.telegram_bot_token,
+                chat_id=settings.telegram_chat_id,
+                deliver_live=bool(settings.telegram_bot_token and settings.telegram_chat_id),
+                run_id=run_id,
+            )
+
+    return report
+
+
+@app.get("/api/discovery/logs")
+def get_discovery_logs() -> List[Dict[str, Any]]:
+    return store.list_automation_logs()
+
+
+@app.get("/linkedin-intake", response_class=HTMLResponse)
+def linkedin_intake_page():
+    """Simple local HTML form to paste LinkedIn #hiring dotnet post URLs and text."""
+    return """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>JobPilot AI - LinkedIn Intake</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem}input,textarea{width:100%;padding:.6rem;margin:.4rem 0 1rem;box-sizing:border-box}button{padding:.7rem 1.2rem;cursor:pointer}</style>
+</head>
+<body>
+<h2>JobPilot AI — LinkedIn Post Intake</h2>
+<form id="f">
+  <label>LinkedIn Post URL *</label>
+  <input id="url" required placeholder="https://www.linkedin.com/posts/..." />
+  <label>Company (optional)</label>
+  <input id="company" placeholder="e.g. Acme Tech" />
+  <label>Designation (optional)</label>
+  <input id="designation" placeholder="e.g. .NET Developer" />
+  <label>Post Text / Job Description *</label>
+  <textarea id="text" rows="7" required placeholder="Paste the LinkedIn post content here..."></textarea>
+  <button type="submit">Evaluate &amp; Save</button>
+</form>
+<pre id="out"></pre>
+<script>
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const r = await fetch('/api/linkedin/intake', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      post_url: document.getElementById('url').value,
+      company: document.getElementById('company').value || null,
+      designation: document.getElementById('designation').value || null,
+      post_text: document.getElementById('text').value
+    })
+  });
+  document.getElementById('out').textContent = JSON.stringify(await r.json(), null, 2);
+};
+</script>
+</body></html>"""

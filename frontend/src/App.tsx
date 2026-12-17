@@ -1,0 +1,1822 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+const API = 'http://127.0.0.1:8000';
+
+type Page =
+  | 'dashboard'
+  | 'discovery'
+  | 'details'
+  | 'apply_links'
+  | 'approvals'
+  | 'tracker'
+  | 'automation'
+  | 'profile';
+
+type SortOrder = 'desc' | 'asc';
+type HrFilter = 'all' | 'no_hr' | 'with_hr';
+
+interface JobRecord {
+  job_id: string;
+  company: string;
+  job_title: string;
+  job_description: string;
+  job_location?: string;
+  job_source: string;
+  source_url: string;
+  match_score?: number;
+  eligibility_status: string;
+  job_processing_status: string;
+  ai_explanation?: string;
+  created_date?: string;
+  action_performed?: string;
+  apply_status?: string;
+  has_hr_contact?: boolean;
+  hr_email?: string;
+  recruiter_name?: string;
+  verification_status?: string;
+}
+
+interface ApprovalRecord {
+  job_id: string;
+  recipient: string;
+  email_subject: string;
+  email_body: string;
+  approval_status: string;
+  gmail_message_id?: string;
+  created_at?: string;
+  company?: string;
+  job_title?: string;
+  cover_letter_text?: string;
+  cover_letter_path?: string;
+}
+
+interface ApplicationRecord {
+  job_id: string;
+  company: string;
+  job_title: string;
+  job_source?: string;
+  application_date?: string;
+  email_status?: string;
+  application_status?: string;
+  interview_status?: string;
+  follow_up_date?: string;
+  recruiter_response?: string;
+  notes?: string;
+}
+
+interface AutomationLog {
+  execution_id: string;
+  workflow_name: string;
+  start_time?: string;
+  end_time?: string;
+  execution_status: string;
+  error_details?: string;
+}
+
+interface RecentActivityItem {
+  type?: string;
+  title: string;
+  detail?: string;
+  timestamp?: string;
+  tab?: string;
+  job_id?: string;
+}
+
+interface DailyReport {
+  jobs_discovered?: number;
+  jobs_eligible?: number;
+  jobs_rejected?: number;
+  jobs_above_7?: number;
+  verified_hr_contacts?: number;
+  hr_contacts_found?: number;
+  unverified_hr_emails?: number;
+  hr_contacts_not_found?: number;
+  contact_discovery_success_rate?: number;
+  pending_approvals?: number;
+  emails_approved_and_sent?: number;
+  failed_operations?: number;
+  automation_runs?: number;
+  jobs_applied?: number;
+  source_breakdown?: Record<string, number>;
+  recent_activity?: RecentActivityItem[];
+}
+
+interface ProfileFormState {
+  full_name: string;
+  email: string;
+  phone: string;
+  total_experience_years: string;
+  notice_period: string;
+  linkedin_url: string;
+  portfolio_url: string;
+  github_url: string;
+  target_roles: string;
+  excluded_roles: string;
+  preferred_locations: string;
+  salary_min_lpa: string;
+  salary_max_lpa: string;
+  skills: string;
+  summary: string;
+}
+
+const formatFetchedTime = (iso?: string) => {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+};
+
+const inDateRange = (iso: string | undefined, fromVal: string, toVal: string): boolean => {
+  if (!fromVal && !toVal) return true;
+  if (!iso) return false;
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return false;
+  if (fromVal) {
+    const fromTs = new Date(fromVal).getTime();
+    if (!Number.isNaN(fromTs) && ts < fromTs) return false;
+  }
+  if (toVal) {
+    const toTs = new Date(toVal).getTime();
+    if (!Number.isNaN(toTs) && ts > toTs + 59999) return false;
+  }
+  return true;
+};
+
+const sortByDate = <T,>(items: T[], getDate: (item: T) => string | undefined, order: SortOrder): T[] => {
+  return [...items].sort((a, b) => {
+    const ta = getDate(a) ? new Date(getDate(a) as string).getTime() : 0;
+    const tb = getDate(b) ? new Date(getDate(b) as string).getTime() : 0;
+    const safeA = Number.isNaN(ta) ? 0 : ta;
+    const safeB = Number.isNaN(tb) ? 0 : tb;
+    return order === 'desc' ? safeB - safeA : safeA - safeB;
+  });
+};
+
+const normalizeApprovalStatus = (status?: string): string => {
+  const s = (status || '').trim();
+  const lower = s.toLowerCase();
+  if (!s || lower === 'pending' || lower === 'pending approval' || lower === 'waiting' || lower === 'waiting for approval' || lower === 'draft') {
+    return 'Waiting for approval';
+  }
+  if (lower === 'approved') return 'Approved';
+  if (lower === 'rejected') return 'Rejected';
+  if (lower === 'sent' || lower === 'mail sent') return 'Sent';
+  return s;
+};
+
+const badgeToneClass = (value?: string): string => {
+  const lower = (value || '').toLowerCase();
+  if (
+    lower.includes('sent') ||
+    lower.includes('approved') ||
+    lower.includes('applied') ||
+    lower.includes('eligible') ||
+    lower.includes('success') ||
+    lower.includes('completed') ||
+    lower === 'ok'
+  ) {
+    return 'success';
+  }
+  if (lower.includes('reject') || lower.includes('fail') || lower.includes('error') || lower.includes('ineligible')) {
+    return 'danger';
+  }
+  if (lower.includes('waiting') || lower.includes('pending') || lower.includes('clicked') || lower.includes('review')) {
+    return 'warning';
+  }
+  if (lower.includes('new') || lower.includes('not applied') || lower.includes('no hr')) {
+    return 'neutral';
+  }
+  return '';
+};
+
+const normalizeTab = (tab?: string): Page => {
+  const t = (tab || '').toLowerCase().trim();
+  if (t === 'discovery' || t === 'jobs') return 'discovery';
+  if (t === 'details' || t === 'job_details') return 'details';
+  if (t === 'apply_links' || t === 'apply-links' || t === 'apply_link' || t === 'apply-link-area') return 'apply_links';
+  if (t === 'approvals' || t === 'approval') return 'approvals';
+  if (t === 'tracker' || t === 'applications') return 'tracker';
+  if (t === 'automation' || t === 'logs') return 'automation';
+  if (t === 'profile' || t === 'settings') return 'profile';
+  return 'dashboard';
+};
+
+export default function App() {
+  const [page, setPage] = useState<Page>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [report, setReport] = useState<DailyReport>({});
+  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [applyLinks, setApplyLinks] = useState<JobRecord[]>([]);
+  const [applyHrFilter, setApplyHrFilter] = useState<HrFilter>('all');
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  const [applications, setApplications] = useState<ApplicationRecord[]>([]);
+  const [logs, setLogs] = useState<AutomationLog[]>([]);
+  const [profile, setProfile] = useState<any>(null);
+
+  const [selectedJob, setSelectedJob] = useState<JobRecord | null>(null);
+  const [savedScrollY, setSavedScrollY] = useState(0);
+
+  const [liUrl, setLiUrl] = useState('');
+  const [liText, setLiText] = useState('');
+  const [statusMsg, setStatusMsg] = useState('');
+  const [auto1Enabled, setAuto1Enabled] = useState(true);
+  const [auto2Enabled, setAuto2Enabled] = useState(true);
+
+  // Filters & sorting
+  const [discFrom, setDiscFrom] = useState('');
+  const [discTo, setDiscTo] = useState('');
+  const [appFrom, setAppFrom] = useState('');
+  const [appTo, setAppTo] = useState('');
+  const [appSort, setAppSort] = useState<SortOrder>('desc');
+  const [trackFrom, setTrackFrom] = useState('');
+  const [trackTo, setTrackTo] = useState('');
+  const [trackSort, setTrackSort] = useState<SortOrder>('desc');
+  const [autoFrom, setAutoFrom] = useState('');
+  const [autoTo, setAutoTo] = useState('');
+  const [autoSort, setAutoSort] = useState<SortOrder>('desc');
+  const [automationRunning, setAutomationRunning] = useState(false);
+
+  // HR Contact Intelligence, ATS Watchlist & Snov.io quota
+  const [hrContacts, setHrContacts] = useState<any[]>([]);
+  const [watchlist, setWatchlist] = useState<any[]>([]);
+  const [snovUsage, setSnovUsage] = useState<any>(null);
+  const [hrDomainInput, setHrDomainInput] = useState('');
+  const [editingHrId, setEditingHrId] = useState<string | null>(null);
+  const [hrEditForm, setHrEditForm] = useState({
+    recruiter_name: '',
+    hr_designation: '',
+    hr_email: '',
+    linkedin_profile: '',
+    company_domain: '',
+    verification_status: 'Verified',
+  });
+  const [newWatchCompany, setNewWatchCompany] = useState('');
+  const [newWatchAts, setNewWatchAts] = useState('greenhouse');
+  const [newWatchSlug, setNewWatchSlug] = useState('');
+  const [newWatchDomain, setNewWatchDomain] = useState('');
+
+  // Inline email edit state (shared between Job Details & Approval Center)
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
+  const [editRecipient, setEditRecipient] = useState('');
+  const [editSubject, setEditSubject] = useState('');
+  const [editBody, setEditBody] = useState('');
+
+  // Profile form & resume upload
+  const [profileForm, setProfileForm] = useState<ProfileFormState>({
+    full_name: '',
+    email: '',
+    phone: '',
+    total_experience_years: '',
+    notice_period: '',
+    linkedin_url: '',
+    portfolio_url: '',
+    github_url: '',
+    target_roles: '',
+    excluded_roles: '',
+    preferred_locations: '',
+    salary_min_lpa: '',
+    salary_max_lpa: '',
+    skills: '',
+    summary: '',
+  });
+  const [resumeFile, setResumeFile] = useState<File | null>(null);
+  const [uploadingResume, setUploadingResume] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const resumeInputRef = useRef<HTMLInputElement | null>(null);
+
+  const syncProfileForm = (p: any) => {
+    if (!p) return;
+    setProfileForm({
+      full_name: p.full_name ?? '',
+      email: p.email ?? '',
+      phone: p.phone ?? '',
+      total_experience_years: String(p.total_experience_years ?? ''),
+      notice_period: p.notice_period ?? '',
+      linkedin_url: p.linkedin_url ?? '',
+      portfolio_url: p.portfolio_url ?? '',
+      github_url: p.github_url ?? '',
+      target_roles: Array.isArray(p.target_roles) ? p.target_roles.join(', ') : '',
+      excluded_roles: Array.isArray(p.excluded_roles) ? p.excluded_roles.join(', ') : '',
+      preferred_locations: Array.isArray(p.preferred_locations) ? p.preferred_locations.join(', ') : '',
+      salary_min_lpa: String(p.salary_min_lpa ?? ''),
+      salary_max_lpa: String(p.salary_max_lpa ?? ''),
+      skills: Array.isArray(p.skills) ? p.skills.join(', ') : '',
+      summary: p.summary ?? '',
+    });
+  };
+
+  const fetchApplyLinks = useCallback(async (filter: HrFilter) => {
+    const res = await fetch(`${API}/api/apply-links?hr_filter=${filter}`);
+    if (res.ok) {
+      const data = await res.json();
+      setApplyLinks(Array.isArray(data) ? data : []);
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [r, j, al, a, apps, l, p, hrs, wl, snov] = await Promise.all([
+        fetch(`${API}/api/reports/daily`).then((x) => x.json()),
+        fetch(`${API}/api/jobs`).then((x) => x.json()),
+        fetch(`${API}/api/apply-links?hr_filter=${applyHrFilter}`).then((x) => x.json()),
+        fetch(`${API}/api/approvals`).then((x) => x.json()),
+        fetch(`${API}/api/applications`).then((x) => x.json()),
+        fetch(`${API}/api/discovery/logs`).then((x) => x.json()),
+        fetch(`${API}/api/profile`).then((x) => x.json()),
+        fetch(`${API}/api/hr/contacts`).then((x) => x.json()),
+        fetch(`${API}/api/watchlist`).then((x) => x.json()),
+        fetch(`${API}/api/snov/usage`).then((x) => x.json()),
+      ]);
+      setReport(r || {});
+      const jobsList: JobRecord[] = Array.isArray(j) ? j : [];
+      setJobs(jobsList);
+      setApplyLinks(Array.isArray(al) ? al : []);
+      setApprovals(Array.isArray(a) ? a : []);
+      setApplications(Array.isArray(apps) ? apps : []);
+      setLogs(Array.isArray(l) ? l : []);
+      setProfile(p);
+      syncProfileForm(p);
+      setHrContacts(Array.isArray(hrs) ? hrs : []);
+      setWatchlist(Array.isArray(wl) ? wl : []);
+      setSnovUsage(snov || null);
+
+      setSelectedJob((prev) => {
+        if (!prev) return null;
+        return jobsList.find((item) => item.job_id === prev.job_id) || prev;
+      });
+    } catch {
+      setStatusMsg('Backend offline — start FastAPI on http://127.0.0.1:8000');
+    }
+  }, [applyHrFilter]);
+
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    const checkStatus = async () => {
+      try {
+        const res = await fetch(`${API}/api/discovery/status`);
+        if (res.ok) {
+          const data = await res.json();
+          setAutomationRunning(Boolean(data.is_running));
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    checkStatus();
+    const timer = window.setInterval(checkStatus, 4000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    fetchApplyLinks(applyHrFilter).catch(() => {});
+  }, [applyHrFilter, fetchApplyLinks]);
+
+  const navigateTo = (target: Page) => {
+    setPage(target);
+    setMobileMenuOpen(false);
+  };
+
+  const viewJobDetails = async (job: JobRecord) => {
+    setSavedScrollY(window.scrollY);
+    setSelectedJob(job);
+    setEditingJobId(null);
+    navigateTo('details');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+
+    try {
+      const res = await fetch(`${API}/api/jobs/${job.job_id}/viewed`, { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        const updatedAction = data.action_performed || 'Viewed';
+        setJobs((prev) =>
+          prev.map((item) => (item.job_id === job.job_id ? { ...item, action_performed: updatedAction } : item))
+        );
+        setSelectedJob((prev) => (prev && prev.job_id === job.job_id ? { ...prev, action_performed: updatedAction } : prev));
+      }
+    } catch {
+      // Keep UI responsive even if viewed tracking call fails
+    }
+  };
+
+  const backToDiscovery = () => {
+    navigateTo('discovery');
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: savedScrollY, behavior: 'auto' });
+      setTimeout(() => window.scrollTo({ top: savedScrollY, behavior: 'auto' }), 40);
+    });
+  };
+
+  const submitLinkedIn = async () => {
+    const res = await fetch(`${API}/api/linkedin/intake`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ post_url: liUrl, post_text: liText }),
+    });
+    const data = await res.json();
+    setStatusMsg(`LinkedIn intake: ${data.eligibility?.decision ?? data.detail}`);
+    setLiUrl('');
+    setLiText('');
+    refreshAll();
+  };
+
+  const runDiscovery = async (useMock = false) => {
+    setAutomationRunning(true);
+    try {
+      const res = await fetch(`${API}/api/discovery/run?use_mock_feeds=${useMock}`, { method: 'POST' });
+      const data = await res.json();
+      setStatusMsg(
+        `Discovery run ${data.run_id} (${useMock ? 'mock' : 'live'}): ${data.jobs_fetched} fetched, ${
+          data.inaccessible_sources?.length ?? 0
+        } inaccessible reported.`
+      );
+      refreshAll();
+    } finally {
+      setAutomationRunning(false);
+    }
+  };
+
+  const updateApplyStatus = async (jobId: string, status: 'Apply button clicked' | 'Applied' | 'Rejected', sourceUrl?: string) => {
+    if (status === 'Apply button clicked' && sourceUrl) {
+      window.open(sourceUrl, '_blank', 'noopener,noreferrer');
+    }
+    const res = await fetch(`${API}/api/jobs/${jobId}/apply-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Status update failed: ${data.detail || 'Error'}`);
+      return;
+    }
+    setStatusMsg(`Updated ${jobId}: ${data.apply_status || status}`);
+    refreshAll();
+  };
+
+  const handleApprovalAction = async (jobId: string, action: 'approve' | 'reject' | 'send') => {
+    const res = await fetch(`${API}/api/approvals/${jobId}/${action}`, { method: 'POST' });
+    const data = await res.json();
+    setStatusMsg(`Approval action (${action}): ${data.status} ${data.reason || ''}`);
+    refreshAll();
+  };
+
+  const handleApproveAndSend = async (approval: ApprovalRecord) => {
+    const norm = normalizeApprovalStatus(approval.approval_status);
+    if (norm !== 'Approved' && norm !== 'Sent') {
+      const appRes = await fetch(`${API}/api/approvals/${approval.job_id}/approve`, { method: 'POST' });
+      const appData = await appRes.json();
+      if (!appRes.ok) {
+        setStatusMsg(`Approve failed: ${appData.detail || appData.reason || 'Error'}`);
+        return;
+      }
+    }
+    const sendRes = await fetch(`${API}/api/approvals/${approval.job_id}/send`, { method: 'POST' });
+    const sendData = await sendRes.json();
+    setStatusMsg(`Approve & Send: ${sendData.status} ${sendData.reason || ''}`);
+    refreshAll();
+  };
+
+  const startEditApproval = (a: ApprovalRecord) => {
+    setEditingJobId(a.job_id);
+    setEditRecipient(a.recipient);
+    setEditSubject(a.email_subject);
+    setEditBody(a.email_body);
+  };
+
+  const saveEditApproval = async (jobId: string) => {
+    const res = await fetch(`${API}/api/approvals/${jobId}/edit`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: editRecipient,
+        subject: editSubject,
+        body: editBody,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Save email edit failed: ${data.detail || 'Error'}`);
+      return;
+    }
+    setStatusMsg(`Updated email draft for ${jobId}.`);
+    setEditingJobId(null);
+    refreshAll();
+  };
+
+  const sendToTelegramApproval = async (jobId: string) => {
+    const res = await fetch(`${API}/api/approvals/${jobId}/draft`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Cannot queue approval: ${data.detail}`);
+      return;
+    }
+    setStatusMsg(`Approval draft created for ${jobId} (Telegram delivered: ${data.telegram_card?.delivered ? 'YES' : 'MOCK'})`);
+    refreshAll();
+  };
+
+  const syncTelegramClicks = async () => {
+    const res = await fetch(`${API}/api/telegram/poll`, { method: 'POST' });
+    const data = await res.json();
+    setStatusMsg(`Synced ${data.processed} Telegram button click(s).`);
+    refreshAll();
+  };
+
+  const findHRForJob = async (jobId: string) => {
+    const res = await fetch(`${API}/api/hr/find/${jobId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ company_domain: hrDomainInput.trim(), use_snov: true }),
+    });
+    const data = await res.json();
+    setStatusMsg(`HR Discovery: ${data.verification_status} (${data.hr_email || 'No email found'}) via ${data.contact_source}`);
+    refreshAll();
+  };
+
+  const verifyHR = async (contactId: string) => {
+    const res = await fetch(`${API}/api/hr/verify/${contactId}`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Verify failed: ${data.detail}`);
+      return;
+    }
+    setStatusMsg(`Email verified: ${data.verification_status}`);
+    refreshAll();
+  };
+
+  const saveHREdit = async (contactId: string) => {
+    const res = await fetch(`${API}/api/hr/${contactId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(hrEditForm),
+    });
+    if (res.ok) {
+      setEditingHrId(null);
+      setStatusMsg('HR contact updated.');
+      refreshAll();
+    }
+  };
+
+  const addWatchlist = async () => {
+    if (!newWatchCompany.trim() || !newWatchSlug.trim()) return;
+    await fetch(`${API}/api/watchlist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        company_name: newWatchCompany.trim(),
+        ats_type: newWatchAts,
+        board_slug: newWatchSlug.trim(),
+        company_domain: newWatchDomain.trim(),
+      }),
+    });
+    setNewWatchCompany('');
+    setNewWatchSlug('');
+    setNewWatchDomain('');
+    setStatusMsg('Added company to ATS Watchlist.');
+    refreshAll();
+  };
+
+  const removeWatchlist = async (id: number) => {
+    await fetch(`${API}/api/watchlist/${id}`, { method: 'DELETE' });
+    refreshAll();
+  };
+
+  const saveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingProfile(true);
+    try {
+      const splitList = (val: string) =>
+        val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      const payload = {
+        ...(profile || {}),
+        full_name: profileForm.full_name.trim(),
+        email: profileForm.email.trim(),
+        phone: profileForm.phone.trim(),
+        total_experience_years: Number(profileForm.total_experience_years) || 0,
+        notice_period: profileForm.notice_period.trim(),
+        linkedin_url: profileForm.linkedin_url.trim(),
+        portfolio_url: profileForm.portfolio_url.trim(),
+        github_url: profileForm.github_url.trim(),
+        target_roles: splitList(profileForm.target_roles),
+        excluded_roles: splitList(profileForm.excluded_roles),
+        preferred_locations: splitList(profileForm.preferred_locations),
+        salary_min_lpa: Number(profileForm.salary_min_lpa) || 0,
+        salary_max_lpa: Number(profileForm.salary_max_lpa) || 0,
+        skills: splitList(profileForm.skills),
+        summary: profileForm.summary.trim(),
+      };
+      const res = await fetch(`${API}/api/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(`Profile update failed: ${data.detail || 'Validation error'}`);
+      } else {
+        setStatusMsg('Profile updated and live-reloaded successfully.');
+        setProfile(data);
+        syncProfileForm(data);
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const uploadResumePdf = async () => {
+    if (!resumeFile) {
+      setStatusMsg('Select a .pdf resume file first.');
+      return;
+    }
+    setUploadingResume(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', resumeFile);
+      const res = await fetch(`${API}/api/profile/resume`, {
+        method: 'POST',
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(`Resume upload failed: ${data.detail || 'Upload error'}`);
+      } else {
+        setStatusMsg(`Resume uploaded: ${data.filename} (${data.resume_pdf_path})`);
+        setResumeFile(null);
+        if (resumeInputRef.current) resumeInputRef.current.value = '';
+        refreshAll();
+      }
+    } finally {
+      setUploadingResume(false);
+    }
+  };
+
+  // Filtered & sorted lists
+  const filteredJobs = useMemo(() => {
+    const filtered = jobs.filter((j) => inDateRange(j.created_date, discFrom, discTo));
+    return sortByDate(filtered, (j) => j.created_date, 'desc');
+  }, [jobs, discFrom, discTo]);
+
+  const filteredApprovals = useMemo(() => {
+    const filtered = approvals.filter((a) => inDateRange(a.created_at, appFrom, appTo));
+    return sortByDate(filtered, (a) => a.created_at, appSort);
+  }, [approvals, appFrom, appTo, appSort]);
+
+  const filteredApplications = useMemo(() => {
+    const filtered = applications.filter((a) => inDateRange(a.application_date, trackFrom, trackTo));
+    return sortByDate(filtered, (a) => a.application_date, trackSort);
+  }, [applications, trackFrom, trackTo, trackSort]);
+
+  const filteredLogs = useMemo(() => {
+    const filtered = logs.filter((l) => inDateRange(l.start_time, autoFrom, autoTo));
+    return sortByDate(filtered, (l) => l.start_time, autoSort);
+  }, [logs, autoFrom, autoTo, autoSort]);
+
+  const selectedApproval = useMemo(() => {
+    if (!selectedJob) return undefined;
+    return approvals.find((a) => a.job_id === selectedJob.job_id);
+  }, [approvals, selectedJob]);
+
+  const funnelData = useMemo(() => {
+    const discovered = report.jobs_discovered ?? 0;
+    const eligible = report.jobs_eligible ?? 0;
+    const above7 = report.jobs_above_7 ?? 0;
+    const appliedOrSent = (report.emails_approved_and_sent ?? 0) + (report.jobs_applied ?? 0);
+    const maxVal = Math.max(discovered, 1);
+    return [
+      { label: 'Discovered', count: discovered, pct: 100, tab: 'discovery' as Page },
+      { label: 'Eligible', count: eligible, pct: Math.round((eligible / maxVal) * 100), tab: 'apply_links' as Page },
+      { label: 'Score > 7.0', count: above7, pct: Math.round((above7 / maxVal) * 100), tab: 'discovery' as Page },
+      { label: 'Applied / Sent', count: appliedOrSent, pct: Math.round((appliedOrSent / maxVal) * 100), tab: 'tracker' as Page },
+    ];
+  }, [report]);
+
+  const sourceEntries = useMemo(() => {
+    const entries = Object.entries(report.source_breakdown || {});
+    entries.sort((a, b) => b[1] - a[1]);
+    return entries;
+  }, [report]);
+
+  const maxSourceCount = useMemo(() => {
+    return Math.max(1, ...sourceEntries.map(([, c]) => c));
+  }, [sourceEntries]);
+
+  const navItems: [Page, string, number | undefined][] = [
+    ['dashboard', 'Dashboard', undefined],
+    ['discovery', 'Job Discovery', jobs.length || undefined],
+    ['details', 'Job Details', undefined],
+    ['apply_links', 'Apply Link Area', applyLinks.length || undefined],
+    ['approvals', 'Approval Center', approvals.filter((a) => normalizeApprovalStatus(a.approval_status) === 'Waiting for approval').length || undefined],
+    ['tracker', 'Application Tracker', applications.length || undefined],
+    ['automation', 'Automation Control', logs.length || undefined],
+    ['profile', 'Profile Settings', undefined],
+  ];
+
+  return (
+    <>
+      <header className="mobile-header">
+        <div className="brand">
+          <span className="brand-dot" />
+          JobPilot AI
+        </div>
+        <button
+          className="hamburger-btn"
+          aria-label="Toggle navigation menu"
+          onClick={() => setMobileMenuOpen((v) => !v)}
+        >
+          ☰
+        </button>
+      </header>
+
+      <div className={`sidebar-backdrop ${mobileMenuOpen ? 'open' : ''}`} onClick={() => setMobileMenuOpen(false)} />
+
+      <div className="layout">
+        <aside className={`sidebar ${mobileMenuOpen ? 'open' : ''}`}>
+          <div className="brand-row">
+            <div className="brand">
+              <span className="brand-dot" />
+              JobPilot AI
+            </div>
+            <button className="mobile-close-btn" aria-label="Close menu" onClick={() => setMobileMenuOpen(false)}>
+              ✕
+            </button>
+          </div>
+
+          {navItems.map(([key, label, count]) => (
+            <button
+              key={key}
+              className={`nav-btn ${page === key ? 'active' : ''}`}
+              onClick={() => navigateTo(key)}
+            >
+              <span>{label}</span>
+              {count !== undefined && <span className="nav-count">{count}</span>}
+            </button>
+          ))}
+
+          {automationRunning && (
+            <div className="automation-running-badge" role="status" aria-live="polite">
+              <span className="automation-pulse-dot" />
+              <span>Automation Running</span>
+            </div>
+          )}
+
+          <div className="sidebar-footer">
+            <div>
+              <strong>{profile?.full_name || 'Candidate'}</strong>
+            </div>
+            <div>AI Job Assistant · Live Sync</div>
+          </div>
+        </aside>
+
+        <main className="main">
+          {statusMsg && (
+            <div className="card status-banner">
+              <span>{statusMsg}</span>
+              <button className="btn sm" onClick={() => setStatusMsg('')}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {page === 'dashboard' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Analytics Dashboard</h2>
+                  <p className="subtitle">Click any KPI, funnel stage, source, or activity item to jump straight to its workflow.</p>
+                </div>
+                <button className="btn" onClick={refreshAll}>Refresh Metrics</button>
+              </div>
+
+              <div className="grid">
+                <button className="card kpi-card" onClick={() => navigateTo('discovery')}>
+                  <div className="kpi-top">
+                    <span className="label">Jobs Discovered</span>
+                    <span className="kpi-link-hint">View →</span>
+                  </div>
+                  <div className="metric">{report.jobs_discovered ?? 0}</div>
+                </button>
+
+                <button className="card kpi-card" onClick={() => navigateTo('apply_links')}>
+                  <div className="kpi-top">
+                    <span className="label">Eligible Jobs</span>
+                    <span className="kpi-link-hint">Apply Area →</span>
+                  </div>
+                  <div className="metric">{report.jobs_eligible ?? 0}</div>
+                </button>
+
+                <button className="card kpi-card" onClick={() => navigateTo('discovery')}>
+                  <div className="kpi-top">
+                    <span className="label">Score &gt; 7.0</span>
+                    <span className="kpi-link-hint">Top Matches →</span>
+                  </div>
+                  <div className="metric">{report.jobs_above_7 ?? 0}</div>
+                </button>
+
+                <button className="card kpi-card" onClick={() => navigateTo('approvals')}>
+                  <div className="kpi-top">
+                    <span className="label">Pending Approvals</span>
+                    <span className="kpi-link-hint">Review →</span>
+                  </div>
+                  <div className="metric">{report.pending_approvals ?? 0}</div>
+                </button>
+
+                <button className="card kpi-card" onClick={() => navigateTo('approvals')}>
+                  <div className="kpi-top">
+                    <span className="label">Emails Sent</span>
+                    <span className="kpi-link-hint">Approvals →</span>
+                  </div>
+                  <div className="metric">{report.emails_approved_and_sent ?? 0}</div>
+                </button>
+
+                <button className="card kpi-card" onClick={() => navigateTo('tracker')}>
+                  <div className="kpi-top">
+                    <span className="label">Applied / Runs</span>
+                    <span className="kpi-link-hint">Tracker →</span>
+                  </div>
+                  <div className="metric">{report.jobs_applied ?? 0}</div>
+                  <div className="label" style={{ marginTop: '0.2rem' }}>
+                    {report.automation_runs ?? 0} runs · {report.jobs_rejected ?? 0} rejected
+                  </div>
+                </button>
+
+                <button className="card kpi-card" onClick={() => navigateTo('discovery')}>
+                  <div className="kpi-top">
+                    <span className="label">HR Contacts Found</span>
+                    <span className="kpi-link-hint">{report.contact_discovery_success_rate ?? 0}% Rate →</span>
+                  </div>
+                  <div className="metric">{report.hr_contacts_found ?? 0}</div>
+                  <div className="label" style={{ marginTop: '0.2rem' }}>
+                    {report.verified_hr_contacts ?? 0} verified · {report.unverified_hr_emails ?? 0} unverified · {report.hr_contacts_not_found ?? 0} not found
+                  </div>
+                </button>
+              </div>
+
+              <div className="analytics-grid">
+                <div className="card">
+                  <div className="section-title">
+                    <span>Application Funnel</span>
+                    <span className="label">Conversion Pipeline</span>
+                  </div>
+                  <div className="funnel-list">
+                    {funnelData.map((stage) => (
+                      <button key={stage.label} className="funnel-row" onClick={() => navigateTo(stage.tab)}>
+                        <div className="funnel-meta">
+                          <span>{stage.label}</span>
+                          <span>
+                            {stage.count} ({stage.pct}%)
+                          </span>
+                        </div>
+                        <div className="bar-track">
+                          <div className="bar-fill" style={{ width: `${Math.min(100, Math.max(stage.count > 0 ? 6 : 0, stage.pct))}%` }} />
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="section-title">
+                    <span>Source Breakdown</span>
+                    <span className="label">By Feed / Intake</span>
+                  </div>
+                  {sourceEntries.length === 0 ? (
+                    <p className="label">No discovered sources yet. Run discovery or paste a LinkedIn post.</p>
+                  ) : (
+                    <div className="source-list">
+                      {sourceEntries.map(([src, count]) => {
+                        const pct = Math.round((count / maxSourceCount) * 100);
+                        return (
+                          <button key={src} className="source-row" onClick={() => navigateTo('discovery')}>
+                            <div className="funnel-meta">
+                              <span>{src}</span>
+                              <span>{count}</span>
+                            </div>
+                            <svg width="100%" height="10" aria-label={`${src}: ${count}`}>
+                              <rect x="0" y="1" width="100%" height="8" rx="4" fill="#e2e8f0" />
+                              <rect x="0" y="1" width={`${Math.max(4, pct)}%`} height="8" rx="4" fill="#0284c7" />
+                            </svg>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="section-title">
+                  <span>Recent Activity</span>
+                  <span className="label">Latest Events</span>
+                </div>
+                {!report.recent_activity || report.recent_activity.length === 0 ? (
+                  <p className="label">No recent activity logged yet.</p>
+                ) : (
+                  <div className="activity-list">
+                    {report.recent_activity.map((item, idx) => (
+                      <button
+                        key={`${item.job_id || item.title}-${idx}`}
+                        className="activity-item"
+                        onClick={() => {
+                          if (item.job_id) {
+                            const matched = jobs.find((j) => j.job_id === item.job_id);
+                            if (matched && normalizeTab(item.tab) === 'details') {
+                              viewJobDetails(matched);
+                              return;
+                            }
+                            if (matched) setSelectedJob(matched);
+                          }
+                          navigateTo(normalizeTab(item.tab));
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: '0.88rem' }}>{item.title}</div>
+                          {item.detail && <div className="label">{item.detail}</div>}
+                        </div>
+                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                          {item.type && <span className="badge neutral">{item.type}</span>}
+                          <div className="label" style={{ marginTop: '0.2rem' }}>{formatFetchedTime(item.timestamp)}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {page === 'discovery' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Job Discovery &amp; LinkedIn Intake</h2>
+                  <p className="subtitle">Latest-first feed with automatic Viewed &amp; Mail workflow tracking.</p>
+                </div>
+              </div>
+
+              <div className="card" style={{ marginBottom: '1rem' }}>
+                <h4 style={{ marginTop: 0 }}>Automation 1: Paste LinkedIn Hiring Post</h4>
+                <input placeholder="https://www.linkedin.com/posts/..." value={liUrl} onChange={(e) => setLiUrl(e.target.value)} />
+                <textarea rows={4} placeholder="Paste LinkedIn post text..." value={liText} onChange={(e) => setLiText(e.target.value)} />
+                <button className="btn primary" onClick={submitLinkedIn}>Evaluate &amp; Save</button>
+              </div>
+
+              <div className="toolbar">
+                <div className="filter-group">
+                  <div className="field-inline">
+                    <label>From (Date &amp; Time)</label>
+                    <input type="datetime-local" value={discFrom} onChange={(e) => setDiscFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date &amp; Time)</label>
+                    <input type="datetime-local" value={discTo} onChange={(e) => setDiscTo(e.target.value)} />
+                  </div>
+                  {(discFrom || discTo) && (
+                    <button className="btn sm" onClick={() => { setDiscFrom(''); setDiscTo(''); }}>Clear</button>
+                  )}
+                </div>
+                <span className="label">Showing {filteredJobs.length} of {jobs.length} jobs (Latest first)</span>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Company</th>
+                      <th>Role</th>
+                      <th>Source</th>
+                      <th>Fetched</th>
+                      <th>Eligibility</th>
+                      <th>Score</th>
+                      <th>Action Performed</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredJobs.length === 0 ? (
+                      <tr><td colSpan={8} style={{ textAlign: 'center', color: '#64748b' }}>No jobs match the selected range.</td></tr>
+                    ) : (
+                      filteredJobs.map((j) => {
+                        const actionLabel = j.action_performed || 'New';
+                        return (
+                          <tr key={j.job_id}>
+                            <td><strong>{j.company}</strong></td>
+                            <td>{j.job_title}</td>
+                            <td>{j.job_source}</td>
+                            <td>{formatFetchedTime(j.created_date)}</td>
+                            <td><span className={`badge ${badgeToneClass(j.eligibility_status)}`}>{j.eligibility_status}</span></td>
+                            <td>{j.match_score ?? '-'}</td>
+                            <td><span className={`badge ${badgeToneClass(actionLabel)}`}>{actionLabel}</span></td>
+                            <td>
+                              <div className="actions-row">
+                                <button className="btn sm" onClick={() => viewJobDetails(j)}>View</button>
+                                {j.has_hr_contact !== false ? (
+                                  <button className="btn sm primary" onClick={() => sendToTelegramApproval(j.job_id)}>
+                                    Draft &amp; Telegram
+                                  </button>
+                                ) : (
+                                  <button
+                                    className="btn sm"
+                                    onClick={() => updateApplyStatus(j.job_id, 'Apply button clicked', j.source_url)}
+                                  >
+                                    Apply Link
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {page === 'details' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Job Details</h2>
+                  <p className="subtitle">Full job description, HR contact status, and email / cover letter workflow.</p>
+                </div>
+                <button className="btn" onClick={backToDiscovery}>← Back to Job Discovery</button>
+              </div>
+
+              {!selectedJob ? (
+                <div className="card">
+                  <p style={{ margin: 0 }}>Select a job from Job Discovery or Apply Link Area to inspect details.</p>
+                </div>
+              ) : (
+                <>
+                  <div className="card" style={{ marginBottom: '1.1rem' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.75rem', alignItems: 'center' }}>
+                      <h3 style={{ margin: 0 }}>{selectedJob.job_title} — {selectedJob.company}</h3>
+                      <div className="actions-row">
+                        <span className={`badge ${badgeToneClass(selectedJob.action_performed || 'Viewed')}`}>
+                          {selectedJob.action_performed || 'Viewed'}
+                        </span>
+                        {selectedJob.apply_status && (
+                          <span className={`badge ${badgeToneClass(selectedJob.apply_status)}`}>{selectedJob.apply_status}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <p style={{ marginTop: '0.75rem' }}>
+                      <strong>Location:</strong> {selectedJob.job_location || 'Unspecified'} |{' '}
+                      <strong>Score:</strong> {selectedJob.match_score ?? 'N/A'}/10 |{' '}
+                      <strong>Fetched:</strong> {formatFetchedTime(selectedJob.created_date)}
+                    </p>
+                    <p><strong>AI Explanation:</strong> {selectedJob.ai_explanation || '-'}</p>
+                    <p>
+                      <strong>Source:</strong>{' '}
+                      <a href={selectedJob.source_url} target="_blank" rel="noreferrer">{selectedJob.source_url}</a>
+                    </p>
+                    <pre className="pre-box">{selectedJob.job_description}</pre>
+                  </div>
+
+                  {(() => {
+                    const hr = hrContacts.find((c) => c.job_id === selectedJob.job_id);
+                    const cid = hr?.contact_id || selectedJob.job_id;
+                    return (
+                      <div className="card">
+                        <div className="section-title">
+                          <span>HR Contact Intelligence</span>
+                          <span className={`badge ${hr?.verification_status === 'Verified' ? 'accept' : 'neutral'}`}>
+                            {hr?.verification_status || 'Not Found'}
+                          </span>
+                        </div>
+                        <div className="two-col" style={{ marginBottom: '0.75rem' }}>
+                          <div>
+                            <p style={{ margin: '0.2rem 0' }}><strong>Recruiter:</strong> {hr?.recruiter_name || 'Not found'}</p>
+                            <p style={{ margin: '0.2rem 0' }}><strong>Designation:</strong> {hr?.hr_designation || '-'}</p>
+                            <p style={{ margin: '0.2rem 0' }}><strong>HR Email:</strong> {hr?.hr_email || 'HR Contact Not Found'}</p>
+                          </div>
+                          <div>
+                            <p style={{ margin: '0.2rem 0' }}><strong>Company Domain:</strong> {hr?.company_domain || '-'}</p>
+                            <p style={{ margin: '0.2rem 0' }}><strong>Source:</strong> {hr?.contact_source || 'None'}</p>
+                            <p style={{ margin: '0.2rem 0' }}>
+                              <strong>LinkedIn:</strong>{' '}
+                              {hr?.linkedin_profile ? (
+                                <a href={hr.linkedin_profile} target="_blank" rel="noreferrer">Open Profile</a>
+                              ) : '-'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {editingHrId === cid ? (
+                          <div style={{ marginBottom: '0.75rem' }}>
+                            <div className="two-col">
+                              <div>
+                                <label className="label">Recruiter Name</label>
+                                <input value={hrEditForm.recruiter_name} onChange={(e) => setHrEditForm({ ...hrEditForm, recruiter_name: e.target.value })} />
+                                <label className="label">Designation</label>
+                                <input value={hrEditForm.hr_designation} onChange={(e) => setHrEditForm({ ...hrEditForm, hr_designation: e.target.value })} />
+                                <label className="label">HR Email</label>
+                                <input value={hrEditForm.hr_email} onChange={(e) => setHrEditForm({ ...hrEditForm, hr_email: e.target.value })} />
+                              </div>
+                              <div>
+                                <label className="label">Company Domain</label>
+                                <input value={hrEditForm.company_domain} onChange={(e) => setHrEditForm({ ...hrEditForm, company_domain: e.target.value })} />
+                                <label className="label">LinkedIn Profile URL</label>
+                                <input value={hrEditForm.linkedin_profile} onChange={(e) => setHrEditForm({ ...hrEditForm, linkedin_profile: e.target.value })} />
+                                <label className="label">Verification Status</label>
+                                <select value={hrEditForm.verification_status} onChange={(e) => setHrEditForm({ ...hrEditForm, verification_status: e.target.value })}>
+                                  <option value="Verified">Verified</option>
+                                  <option value="Unverified">Unverified</option>
+                                  <option value="Invalid">Invalid</option>
+                                  <option value="Not found">Not found</option>
+                                </select>
+                              </div>
+                            </div>
+                            <div className="actions-row">
+                              <button className="btn primary" onClick={() => saveHREdit(cid)}>Save Contact</button>
+                              <button className="btn" onClick={() => setEditingHrId(null)}>Cancel</button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="actions-row" style={{ flexWrap: 'wrap' }}>
+                            <input
+                              style={{ width: '200px', margin: 0 }}
+                              placeholder="Company domain (e.g. zoho.com)"
+                              value={hrDomainInput}
+                              onChange={(e) => setHrDomainInput(e.target.value)}
+                            />
+                            <button className="btn primary" onClick={() => findHRForJob(selectedJob.job_id)}>Find HR Contact</button>
+                            {hr?.hr_email && (
+                              <>
+                                <button className="btn" onClick={() => verifyHR(cid)}>Verify Email</button>
+                                <button
+                                  className="btn"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(hr.hr_email);
+                                    setStatusMsg(`Copied ${hr.hr_email}`);
+                                  }}
+                                >
+                                  Copy Email
+                                </button>
+                              </>
+                            )}
+                            {hr?.linkedin_profile && (
+                              <a className="btn" href={hr.linkedin_profile} target="_blank" rel="noreferrer">Open LinkedIn</a>
+                            )}
+                            <button className="btn" onClick={() => findHRForJob(selectedJob.job_id)}>Refresh Contact</button>
+                            {hr && (
+                              <button
+                                className="btn"
+                                onClick={() => {
+                                  setEditingHrId(cid);
+                                  setHrEditForm({
+                                    recruiter_name: hr.recruiter_name || '',
+                                    hr_designation: hr.hr_designation || '',
+                                    hr_email: hr.hr_email || '',
+                                    linkedin_profile: hr.linkedin_profile || '',
+                                    company_domain: hr.company_domain || '',
+                                    verification_status: hr.verification_status || 'Verified',
+                                  });
+                                }}
+                              >
+                                Edit Contact
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {selectedJob.has_hr_contact || selectedApproval ? (
+                    <div className="card">
+                      <div className="section-title">
+                        <span>Generated Mail &amp; Cover Letter Preview</span>
+                        {selectedApproval && (
+                          <span className={`badge ${badgeToneClass(normalizeApprovalStatus(selectedApproval.approval_status))}`}>
+                            {normalizeApprovalStatus(selectedApproval.approval_status)}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="label" style={{ marginTop: 0 }}>
+                        <strong>HR Contact:</strong> {selectedJob.recruiter_name || 'Recruiter'} ({selectedJob.hr_email || selectedApproval?.recipient || 'Verified Contact'})
+                        {selectedJob.verification_status ? ` · ${selectedJob.verification_status}` : ''}
+                      </p>
+
+                      {!selectedApproval ? (
+                        <div style={{ marginTop: '0.75rem' }}>
+                          <p className="label">No mail draft generated for this job yet.</p>
+                          <button className="btn primary" onClick={() => sendToTelegramApproval(selectedJob.job_id)}>
+                            Generate Mail &amp; Cover Letter Preview
+                          </button>
+                        </div>
+                      ) : editingJobId === selectedApproval.job_id ? (
+                        <div>
+                          <label className="label">Recipient</label>
+                          <input value={editRecipient} onChange={(e) => setEditRecipient(e.target.value)} />
+                          <label className="label">Subject</label>
+                          <input value={editSubject} onChange={(e) => setEditSubject(e.target.value)} />
+                          <label className="label">Email Body</label>
+                          <textarea rows={7} value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                          <div className="actions-row">
+                            <button className="btn primary" onClick={() => saveEditApproval(selectedApproval.job_id)}>Save Changes</button>
+                            <button className="btn" onClick={() => setEditingJobId(null)}>Cancel</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="two-col">
+                            <div>
+                              <p style={{ margin: '0.25rem 0' }}><strong>To:</strong> {selectedApproval.recipient}</p>
+                              <p style={{ margin: '0.25rem 0 0.5rem' }}><strong>Subject:</strong> {selectedApproval.email_subject}</p>
+                              <pre className="pre-box">{selectedApproval.email_body}</pre>
+                            </div>
+                            <div>
+                              <p style={{ margin: '0.25rem 0 0.5rem' }}>
+                                <strong>Cover Letter Attachment:</strong>{' '}
+                                <span className="badge neutral">
+                                  Dinesh_Cover_letter.pdf
+                                </span>
+                              </p>
+                              <pre className="pre-box">
+                                {selectedApproval.cover_letter_text || 'Cover letter PDF will be attached alongside resume upon send.'}
+                              </pre>
+                            </div>
+                          </div>
+
+                          <div className="actions-row">
+                            <button className="btn primary" onClick={() => handleApproveAndSend(selectedApproval)}>
+                              Approve &amp; Send Mail
+                            </button>
+                            <button className="btn" onClick={() => startEditApproval(selectedApproval)}>Edit</button>
+                            <button className="btn danger" onClick={() => handleApprovalAction(selectedApproval.job_id, 'reject')}>
+                              Reject
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="card">
+                      <div className="section-title">
+                        <span>No HR Contact</span>
+                        <span className="badge neutral">Direct Application Required</span>
+                      </div>
+                      <p className="label" style={{ marginTop: 0 }}>
+                        No recruiter or HR email was found for this posting. Use the external application link directly or reject it.
+                      </p>
+                      <div className="actions-row">
+                        <button
+                          className="btn primary"
+                          onClick={() => updateApplyStatus(selectedJob.job_id, 'Apply button clicked', selectedJob.source_url)}
+                        >
+                          Apply Link ↗
+                        </button>
+                        <button
+                          className="btn danger"
+                          onClick={() => updateApplyStatus(selectedJob.job_id, 'Rejected')}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {page === 'apply_links' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Apply Link Area</h2>
+                  <p className="subtitle">All eligible &amp; review jobs sorted by match score for quick direct application tracking.</p>
+                </div>
+              </div>
+
+              <div className="toolbar">
+                <div className="pill-tabs">
+                  <button className={`pill-tab ${applyHrFilter === 'all' ? 'active' : ''}`} onClick={() => setApplyHrFilter('all')}>
+                    All
+                  </button>
+                  <button className={`pill-tab ${applyHrFilter === 'no_hr' ? 'active' : ''}`} onClick={() => setApplyHrFilter('no_hr')}>
+                    No HR Info
+                  </button>
+                  <button className={`pill-tab ${applyHrFilter === 'with_hr' ? 'active' : ''}`} onClick={() => setApplyHrFilter('with_hr')}>
+                    With HR Info
+                  </button>
+                </div>
+                <span className="label">{applyLinks.length} job(s) sorted by score</span>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Company</th>
+                      <th>Role</th>
+                      <th>Score</th>
+                      <th>HR Info</th>
+                      <th>Fetched</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {applyLinks.length === 0 ? (
+                      <tr><td colSpan={7} style={{ textAlign: 'center', color: '#64748b' }}>No jobs found for this filter.</td></tr>
+                    ) : (
+                      applyLinks.map((j) => {
+                        const statusText = j.apply_status || 'Not Applied';
+                        return (
+                          <tr key={j.job_id}>
+                            <td><strong>{j.company}</strong></td>
+                            <td>
+                              <button
+                                className="btn sm"
+                                style={{ border: 'none', padding: 0, background: 'transparent', color: '#0284c7', fontWeight: 600 }}
+                                onClick={() => viewJobDetails(j)}
+                              >
+                                {j.job_title}
+                              </button>
+                            </td>
+                            <td><strong>{j.match_score ?? '-'}</strong></td>
+                            <td>
+                              {j.has_hr_contact ? (
+                                <span className="badge success">{j.hr_email || 'With HR Info'}</span>
+                              ) : (
+                                <span className="badge neutral">No HR Info</span>
+                              )}
+                            </td>
+                            <td>{formatFetchedTime(j.created_date)}</td>
+                            <td><span className={`badge ${badgeToneClass(statusText)}`}>{statusText}</span></td>
+                            <td>
+                              <div className="actions-row">
+                                <button
+                                  className="btn sm primary"
+                                  onClick={() => updateApplyStatus(j.job_id, 'Apply button clicked', j.source_url)}
+                                >
+                                  Apply Link ↗
+                                </button>
+                                <button
+                                  className="btn sm success"
+                                  disabled={statusText === 'Applied'}
+                                  onClick={() => updateApplyStatus(j.job_id, 'Applied')}
+                                >
+                                  Mark Applied
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {page === 'approvals' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Human Approval Center</h2>
+                  <p className="subtitle">Review, edit, approve, and send JD-tailored emails &amp; cover letters.</p>
+                </div>
+                <button className="btn primary" onClick={syncTelegramClicks}>Sync Telegram Button Clicks</button>
+              </div>
+
+              <div className="toolbar">
+                <div className="filter-group">
+                  <div className="field-inline">
+                    <label>From (Date &amp; Time)</label>
+                    <input type="datetime-local" value={appFrom} onChange={(e) => setAppFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date &amp; Time)</label>
+                    <input type="datetime-local" value={appTo} onChange={(e) => setAppTo(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>Sort Order</label>
+                    <select value={appSort} onChange={(e) => setAppSort(e.target.value as SortOrder)}>
+                      <option value="desc">Latest to Oldest</option>
+                      <option value="asc">Oldest to Latest</option>
+                    </select>
+                  </div>
+                  {(appFrom || appTo) && (
+                    <button className="btn sm" onClick={() => { setAppFrom(''); setAppTo(''); }}>Clear</button>
+                  )}
+                </div>
+                <span className="label">{filteredApprovals.length} approval record(s)</span>
+              </div>
+
+              {filteredApprovals.length === 0 ? (
+                <div className="card"><p style={{ margin: 0 }}>No drafts match the current filter.</p></div>
+              ) : (
+                filteredApprovals.map((a) => {
+                  const clearStatus = normalizeApprovalStatus(a.approval_status);
+                  return (
+                    <div key={a.job_id} className="card" style={{ marginBottom: '1rem' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.5rem', alignItems: 'center' }}>
+                        <h4 style={{ margin: 0 }}>
+                          {a.email_subject}
+                          {a.company ? ` — ${a.company}` : ''}
+                        </h4>
+                        <div className="actions-row">
+                          <span className="label">{formatFetchedTime(a.created_at)}</span>
+                          <span className={`badge ${badgeToneClass(clearStatus)}`}>{clearStatus}</span>
+                        </div>
+                      </div>
+
+                      <p style={{ margin: '0.45rem 0' }}>
+                        <strong>To:</strong> {a.recipient}
+                        {a.job_title ? ` · Role: ${a.job_title}` : ''}
+                      </p>
+
+                      {editingJobId === a.job_id ? (
+                        <div>
+                          <label className="label">Recipient</label>
+                          <input value={editRecipient} onChange={(e) => setEditRecipient(e.target.value)} />
+                          <label className="label">Subject</label>
+                          <input value={editSubject} onChange={(e) => setEditSubject(e.target.value)} />
+                          <label className="label">Body</label>
+                          <textarea rows={6} value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                          <div className="actions-row">
+                            <button className="btn primary" onClick={() => saveEditApproval(a.job_id)}>Save Edit</button>
+                            <button className="btn" onClick={() => setEditingJobId(null)}>Cancel</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <pre className="pre-box">{a.email_body}</pre>
+                          {a.cover_letter_text && (
+                            <details style={{ marginBottom: '0.85rem' }}>
+                              <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: '0.85rem', color: '#0284c7' }}>
+                                Cover Letter Preview ({a.cover_letter_path ? a.cover_letter_path.split(/[/\\]/).pop() : 'PDF Attached'})
+                              </summary>
+                              <pre className="pre-box">{a.cover_letter_text}</pre>
+                            </details>
+                          )}
+                          <div className="actions-row">
+                            <button className="btn primary" onClick={() => handleApprovalAction(a.job_id, 'approve')}>Approve</button>
+                            <button className="btn" onClick={() => handleApprovalAction(a.job_id, 'send')}>Send (Dry-Run/Live)</button>
+                            <button className="btn" onClick={() => startEditApproval(a)}>Edit</button>
+                            <button className="btn danger" onClick={() => handleApprovalAction(a.job_id, 'reject')}>Reject</button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </>
+          )}
+
+          {page === 'tracker' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Application Tracker</h2>
+                  <p className="subtitle">Synced application &amp; email outcomes sorted latest-first.</p>
+                </div>
+              </div>
+
+              <div className="toolbar">
+                <div className="filter-group">
+                  <div className="field-inline">
+                    <label>From (Date &amp; Time)</label>
+                    <input type="datetime-local" value={trackFrom} onChange={(e) => setTrackFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date &amp; Time)</label>
+                    <input type="datetime-local" value={trackTo} onChange={(e) => setTrackTo(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>Sort Order</label>
+                    <select value={trackSort} onChange={(e) => setTrackSort(e.target.value as SortOrder)}>
+                      <option value="desc">Latest to Oldest</option>
+                      <option value="asc">Oldest to Latest</option>
+                    </select>
+                  </div>
+                  {(trackFrom || trackTo) && (
+                    <button className="btn sm" onClick={() => { setTrackFrom(''); setTrackTo(''); }}>Clear</button>
+                  )}
+                </div>
+                <span className="label">{filteredApplications.length} application(s)</span>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Company</th>
+                      <th>Role</th>
+                      <th>Source</th>
+                      <th>Date &amp; Time</th>
+                      <th>Email Status</th>
+                      <th>Application Status</th>
+                      <th>Interview / Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredApplications.length === 0 ? (
+                      <tr><td colSpan={7} style={{ textAlign: 'center', color: '#64748b' }}>No tracked applications in selected range.</td></tr>
+                    ) : (
+                      filteredApplications.map((a) => (
+                        <tr key={a.job_id}>
+                          <td><strong>{a.company}</strong></td>
+                          <td>{a.job_title}</td>
+                          <td>{a.job_source || '-'}</td>
+                          <td>{formatFetchedTime(a.application_date)}</td>
+                          <td><span className={`badge ${badgeToneClass(a.email_status)}`}>{a.email_status || '-'}</span></td>
+                          <td><span className={`badge ${badgeToneClass(a.application_status)}`}>{a.application_status || '-'}</span></td>
+                          <td>{a.interview_status || a.notes || '-'}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {page === 'automation' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Automation Control Center</h2>
+                  <p className="subtitle">Manage scheduled discovery workflows and inspect timestamped run logs.</p>
+                </div>
+              </div>
+
+              <div className="card" style={{ marginBottom: '1rem' }}>
+                <p style={{ marginTop: 0 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                    <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={auto1Enabled} onChange={(e) => setAuto1Enabled(e.target.checked)} />
+                    Automation 1: LinkedIn Intake Enabled
+                  </label>
+                </p>
+                <p>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                    <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={auto2Enabled} onChange={(e) => setAuto2Enabled(e.target.checked)} />
+                    Automation 2: Multi-Source Discovery (Every 4 Hours)
+                  </label>
+                </p>
+                <div className="actions-row">
+                  <button className="btn primary" onClick={() => runDiscovery(false)}>Run Live Discovery (APIs + Gmail Alerts)</button>
+                  <button className="btn" onClick={() => runDiscovery(true)}>Run Sample Test Feed</button>
+                </div>
+                {snovUsage && (
+                  <p className="label" style={{ marginTop: '0.6rem', marginBottom: 0 }}>
+                    <strong>Snov.io Free Quota:</strong> Daily {snovUsage.daily_used}/{snovUsage.daily_cap} · Monthly {snovUsage.monthly_used}/{snovUsage.monthly_limit} ({snovUsage.configured ? 'Connected' : 'Unconfigured'})
+                  </p>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="section-title">
+                  <span>Direct Employer ATS Watchlist ({watchlist.length})</span>
+                </div>
+                <div className="actions-row" style={{ flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+                  <input style={{ width: '160px', margin: 0 }} placeholder="Company (e.g. Zoho)" value={newWatchCompany} onChange={(e) => setNewWatchCompany(e.target.value)} />
+                  <select style={{ width: '150px', margin: 0 }} value={newWatchAts} onChange={(e) => setNewWatchAts(e.target.value)}>
+                    <option value="greenhouse">Greenhouse</option>
+                    <option value="lever">Lever</option>
+                    <option value="ashby">Ashby</option>
+                    <option value="smartrecruiters">SmartRecruiters</option>
+                    <option value="workable">Workable</option>
+                  </select>
+                  <input style={{ width: '150px', margin: 0 }} placeholder="Board slug" value={newWatchSlug} onChange={(e) => setNewWatchSlug(e.target.value)} />
+                  <input style={{ width: '160px', margin: 0 }} placeholder="Domain (optional)" value={newWatchDomain} onChange={(e) => setNewWatchDomain(e.target.value)} />
+                  <button className="btn primary" onClick={addWatchlist}>Add Company</button>
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Company</th><th>ATS</th><th>Slug</th><th>Domain</th><th>Action</th></tr></thead>
+                    <tbody>
+                      {watchlist.map((w) => (
+                        <tr key={w.id}>
+                          <td>{w.company_name}</td>
+                          <td>{w.ats_type}</td>
+                          <td>{w.board_slug}</td>
+                          <td>{w.company_domain || '-'}</td>
+                          <td><button className="btn sm danger" onClick={() => removeWatchlist(w.id)}>Remove</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="toolbar">
+                <div className="filter-group">
+                  <div className="field-inline">
+                    <label>From (Date &amp; Time)</label>
+                    <input type="datetime-local" value={autoFrom} onChange={(e) => setAutoFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date &amp; Time)</label>
+                    <input type="datetime-local" value={autoTo} onChange={(e) => setAutoTo(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>Sort Order</label>
+                    <select value={autoSort} onChange={(e) => setAutoSort(e.target.value as SortOrder)}>
+                      <option value="desc">Latest to Oldest</option>
+                      <option value="asc">Oldest to Latest</option>
+                    </select>
+                  </div>
+                  {(autoFrom || autoTo) && (
+                    <button className="btn sm" onClick={() => { setAutoFrom(''); setAutoTo(''); }}>Clear</button>
+                  )}
+                </div>
+                <span className="label">{filteredLogs.length} run(s)</span>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Execution ID</th>
+                      <th>Workflow</th>
+                      <th>Start Date &amp; Time</th>
+                      <th>End Date &amp; Time</th>
+                      <th>Status</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredLogs.length === 0 ? (
+                      <tr><td colSpan={6} style={{ textAlign: 'center', color: '#64748b' }}>No automation logs in selected range.</td></tr>
+                    ) : (
+                      filteredLogs.map((l) => (
+                        <tr key={l.execution_id}>
+                          <td><code>{l.execution_id}</code></td>
+                          <td>{l.workflow_name}</td>
+                          <td>{formatFetchedTime(l.start_time)}</td>
+                          <td>{formatFetchedTime(l.end_time)}</td>
+                          <td><span className={`badge ${badgeToneClass(l.execution_status)}`}>{l.execution_status}</span></td>
+                          <td>{l.error_details || 'OK'}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {page === 'profile' && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h2>Profile Settings (Source of Truth)</h2>
+                  <p className="subtitle">Edits persist to SQLite and live-reload immediately without restarting the backend.</p>
+                </div>
+              </div>
+
+              {profile && (
+                <div className="card" style={{ marginBottom: '1.1rem' }}>
+                  <p style={{ marginTop: 0 }}>
+                    <strong>Candidate:</strong> {profile.full_name} ({profile.total_experience_years} yrs · {profile.notice_period || 'Immediate Joiner'})
+                  </p>
+                  <p>
+                    <strong>Links:</strong>{' '}
+                    <a href={profile.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a> |{' '}
+                    <a href={profile.portfolio_url} target="_blank" rel="noreferrer">Portfolio</a>
+                    {profile.github_url && (
+                      <>
+                        {' '}| <a href={profile.github_url} target="_blank" rel="noreferrer">GitHub</a>
+                      </>
+                    )}
+                  </p>
+                  <p style={{ marginBottom: 0 }}>
+                    <strong>Target Salary:</strong> ₹{profile.salary_min_lpa}–{profile.salary_max_lpa} LPA
+                  </p>
+                </div>
+              )}
+
+              <div className="card" style={{ marginBottom: '1.1rem' }}>
+                <h4 style={{ marginTop: 0 }}>Upload Resume PDF</h4>
+                <p className="label" style={{ marginTop: 0 }}>
+                  Current Resume Path: <code>{profile?.resume_pdf_path || 'resumes/Dinesh_Palani_Resume.pdf'}</code>
+                </p>
+                <div className="actions-row">
+                  <input
+                    ref={resumeInputRef}
+                    type="file"
+                    accept=".pdf,application/pdf"
+                    style={{ width: 'auto', margin: 0 }}
+                    onChange={(e) => setResumeFile(e.target.files?.[0] || null)}
+                  />
+                  <button className="btn primary" disabled={uploadingResume} onClick={uploadResumePdf}>
+                    {uploadingResume ? 'Uploading...' : 'Upload Resume PDF'}
+                  </button>
+                </div>
+              </div>
+
+              <form className="card" onSubmit={saveProfile}>
+                <h4 style={{ marginTop: 0 }}>Edit Profile</h4>
+                <div className="form-grid">
+                  <div>
+                    <label className="label">Full Name</label>
+                    <input value={profileForm.full_name} onChange={(e) => setProfileForm({ ...profileForm, full_name: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">Email</label>
+                    <input value={profileForm.email} onChange={(e) => setProfileForm({ ...profileForm, email: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">Phone</label>
+                    <input value={profileForm.phone} onChange={(e) => setProfileForm({ ...profileForm, phone: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">Experience (Years)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={profileForm.total_experience_years}
+                      onChange={(e) => setProfileForm({ ...profileForm, total_experience_years: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="label">Notice Period</label>
+                    <input value={profileForm.notice_period} onChange={(e) => setProfileForm({ ...profileForm, notice_period: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">LinkedIn URL</label>
+                    <input value={profileForm.linkedin_url} onChange={(e) => setProfileForm({ ...profileForm, linkedin_url: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">Portfolio URL</label>
+                    <input value={profileForm.portfolio_url} onChange={(e) => setProfileForm({ ...profileForm, portfolio_url: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">GitHub URL</label>
+                    <input value={profileForm.github_url} onChange={(e) => setProfileForm({ ...profileForm, github_url: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className="label">Salary Min (LPA)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={profileForm.salary_min_lpa}
+                      onChange={(e) => setProfileForm({ ...profileForm, salary_min_lpa: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="label">Salary Max (LPA)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={profileForm.salary_max_lpa}
+                      onChange={(e) => setProfileForm({ ...profileForm, salary_max_lpa: e.target.value })}
+                    />
+                  </div>
+                  <div className="full-span">
+                    <label className="label">Target Roles (comma-separated)</label>
+                    <input value={profileForm.target_roles} onChange={(e) => setProfileForm({ ...profileForm, target_roles: e.target.value })} />
+                  </div>
+                  <div className="full-span">
+                    <label className="label">Excluded Roles (comma-separated)</label>
+                    <input value={profileForm.excluded_roles} onChange={(e) => setProfileForm({ ...profileForm, excluded_roles: e.target.value })} />
+                  </div>
+                  <div className="full-span">
+                    <label className="label">Preferred Locations (comma-separated)</label>
+                    <input
+                      value={profileForm.preferred_locations}
+                      onChange={(e) => setProfileForm({ ...profileForm, preferred_locations: e.target.value })}
+                    />
+                  </div>
+                  <div className="full-span">
+                    <label className="label">Skills (comma-separated)</label>
+                    <input value={profileForm.skills} onChange={(e) => setProfileForm({ ...profileForm, skills: e.target.value })} />
+                  </div>
+                  <div className="full-span">
+                    <label className="label">Summary</label>
+                    <textarea rows={3} value={profileForm.summary} onChange={(e) => setProfileForm({ ...profileForm, summary: e.target.value })} />
+                  </div>
+                </div>
+                <button type="submit" className="btn primary" disabled={savingProfile}>
+                  {savingProfile ? 'Saving...' : 'Save Profile'}
+                </button>
+              </form>
+            </>
+          )}
+        </main>
+      </div>
+    </>
+  );
+}
