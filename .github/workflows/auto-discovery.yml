@@ -1,0 +1,46 @@
+name: JobPilot AI Auto-Discovery
+
+on:
+  schedule:
+    # Runs every 4 hours (UTC) even when your laptop is off
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-discovery:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake up Render backend & run discovery
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          if [ -z "$BACKEND_URL" ]; then
+            echo "BACKEND_URL secret is not set. Add it in GitHub Repo -> Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          BASE_URL="${BACKEND_URL%/}"
+          AUTH_HEADER=""
+          if [ -n "$ADMIN_PASSWORD" ]; then
+            AUTH_HEADER="Authorization: Bearer $ADMIN_PASSWORD"
+          fi
+
+          echo "Waking up backend at $BASE_URL/health..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/health" || true)
+            if [ "$STATUS" = "200" ]; then
+              echo "Backend is awake!"
+              break
+            fi
+            echo "Attempt $i: HTTP $STATUS, waiting 10s for Render cold start..."
+            sleep 10
+          done
+
+          echo "Triggering job discovery..."
+          curl -fsS -X POST ${AUTH_HEADER:+-H "$AUTH_HEADER"} "$BASE_URL/api/discovery/run?use_mock_feeds=false"
+          echo ""
+
+          echo "Polling Telegram callbacks..."
+          curl -fsS -X POST ${AUTH_HEADER:+-H "$AUTH_HEADER"} "$BASE_URL/api/telegram/poll" || true
+          echo ""

@@ -1,0 +1,56 @@
+services:
+  - type: web
+    name: jobpilot-ai-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: HUNTER_API_KEY
+        sync: false
+      - key: SNOV_CLIENT_ID
+        sync: false
+      - key: SNOV_CLIENT_SECRET
+        sync: false
+      - key: ADZUNA_APP_ID
+        sync: false
+      - key: ADZUNA_APP_KEY
+        sync: false
+      - key: JOOBLE_API_KEY
+        sync: false
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GMAIL_CREDENTIALS_PATH
+        value: gmail-oauth.json
+      - key: GOOGLE_SHEETS_CREDENTIALS_PATH
+        value: google-sheets-key.json
+      - key: GMAIL_OAUTH_B64
+        sync: false
+      - key: GMAIL_TOKEN_B64
+        sync: false
+      - key: GOOGLE_SHEETS_KEY_B64
+        sync: false
+      - key: RESUME_PDF_PATH
+        value: ../resumes/Dinesh_Palani_Resume.pdf
+      - key: DRY_RUN_EMAILS
+        value: "true"
