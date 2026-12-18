@@ -11,6 +11,8 @@ class Settings(BaseSettings):
 
     app_name: str = "JobPilot AI"
     app_env: str = "development"
+    log_level: str = ""
+    http_retry_attempts: int = 2
     database_url: str = "sqlite:///./jobpilot.db"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
     admin_password: str = ""

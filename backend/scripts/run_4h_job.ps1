@@ -1,5 +1,5 @@
-$backendDir = "C:\Users\Dinesh\.gemini\antigravity\scratch\JobPilot-AI\backend"
-$frontendDir = "C:\Users\Dinesh\.gemini\antigravity\scratch\JobPilot-AI\frontend"
+$backendDir = "F:\JobPilot-AI\backend"
+$frontendDir = "F:\JobPilot-AI\frontend"
 
 # Start backend if port 8000 is not already listening
 if (-not (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)) {

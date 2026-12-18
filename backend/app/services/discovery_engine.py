@@ -6,7 +6,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from app.core.logging import get_logger, log_error
 from app.models.job import JobOpportunityInput
+
+logger = get_logger("services.discovery_engine")
 
 
 class SourceFetchResult(BaseModel):
@@ -170,6 +173,8 @@ class DiscoveryRunReport(BaseModel):
     jobs_merged: int
     jobs_rejected: int
     jobs_above_threshold: int
+    jobs_failed: int = 0
+    failed_jobs: List[Dict[str, str]] = []
 
 
 def run_discovery_cycle(
@@ -183,26 +188,67 @@ def run_discovery_cycle(
     since = started - timedelta(hours=lookback_hours)
 
     inaccessible: List[Dict[str, str]] = []
-    fetched = inserted = merged = rejected = above_threshold = 0
+    failed_jobs: List[Dict[str, str]] = []
+    fetched = inserted = merged = rejected = above_threshold = failed = 0
 
     for source in sorted(sources, key=lambda s: s.priority):
-        res = source.fetch_recent_jobs(since)
+        try:
+            res = source.fetch_recent_jobs(since)
+        except Exception as exc:  # noqa: BLE001
+            log_error(logger, f"fetch_source:{source.name}", exc, context_id=run_id, warn_only=True)
+            inaccessible.append({"source": source.name, "reason": str(exc)})
+            continue
+
         if res.status != "ok":
+            logger.warning(
+                "op=fetch_source | id=%s | source=%s | status=%s | reason=%s",
+                run_id,
+                res.source_name,
+                res.status,
+                res.error_detail or res.status,
+            )
             inaccessible.append({"source": res.source_name, "reason": res.error_detail or res.status})
             continue
+
         for job in res.jobs:
             fetched += 1
-            out = intake_fn(job)
-            if out.storage_action == "inserted":
-                inserted += 1
-            elif out.storage_action == "merged":
-                merged += 1
-            if out.eligibility.decision.value == "REJECT":
-                rejected += 1
-            if out.scoring and out.scoring.proceed_to_hr_research:
-                above_threshold += 1
+            try:
+                out = intake_fn(job)
+                if out.storage_action == "inserted":
+                    inserted += 1
+                elif out.storage_action == "merged":
+                    merged += 1
+                if out.eligibility.decision.value == "REJECT":
+                    rejected += 1
+                if out.scoring and out.scoring.proceed_to_hr_research:
+                    above_threshold += 1
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                log_error(
+                    logger,
+                    f"intake_job:{job.company}/{job.job_title[:40]}",
+                    exc,
+                    context_id=run_id,
+                )
+                failed_jobs.append(
+                    {
+                        "company": job.company,
+                        "job_title": job.job_title,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+                )
 
     finished = datetime.now(timezone.utc)
+    logger.info(
+        "op=discovery_cycle_complete | id=%s | fetched=%d | inserted=%d | merged=%d | rejected=%d | matched=%d | failed=%d",
+        run_id,
+        fetched,
+        inserted,
+        merged,
+        rejected,
+        above_threshold,
+        failed,
+    )
     return DiscoveryRunReport(
         run_id=run_id,
         started_at=started.isoformat(),
@@ -214,4 +260,6 @@ def run_discovery_cycle(
         jobs_merged=merged,
         jobs_rejected=rejected,
         jobs_above_threshold=above_threshold,
+        jobs_failed=failed,
+        failed_jobs=failed_jobs,
     )

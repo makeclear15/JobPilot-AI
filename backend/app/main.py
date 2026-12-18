@@ -17,6 +17,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import get_settings, materialize_secret_files
+from app.core.http_retry import request_with_retry
+from app.core.logging import configure_logging, get_logger, log_error
 from app.db.factory import StoreType, create_store
 from app.models.job import EligibilityDecision, EligibilityResult, JobOpportunityInput, ScoringResult
 from app.models.profile import CandidateProfile, apply_profile_updates, get_active_profile
@@ -27,10 +29,10 @@ from app.services.approval_service import (
     poll_telegram_callbacks_once,
 )
 from app.services.discovery_engine import DiscoveryRunReport, build_default_sources, run_discovery_cycle
-from app.services.eligibility_engine import evaluate_eligibility
+from app.services.eligibility_engine import _is_non_english, evaluate_eligibility
 from app.services.email_generator import generate_application_email
 from app.services.fingerprint import compute_cross_portal_key
-from app.services.gemini_matcher import evaluate_with_gemini_and_retry
+from app.services.gemini_matcher import evaluate_with_gemini_and_retry, translate_job_to_english
 from app.services.gmail_service import send_approved_email
 from app.services.hr_research import HRContactResult, research_hr_contact
 from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from_linkedin_post
@@ -39,16 +41,18 @@ from app.services.hunter_client import HunterClient
 from app.services.snov_client import SnovClient
 
 settings = get_settings()
+configure_logging(settings.app_env, settings.log_level)
+logger = get_logger("main")
 materialize_secret_files(settings)
 store: StoreType = create_store(settings.database_url)
 
-# Hydrate live in-memory profile from SQLite if previously saved
+# Hydrate live in-memory profile from SQLite/Postgres if previously saved
 _persisted_profile = store.load_profile()
 if _persisted_profile:
     try:
         apply_profile_updates(_persisted_profile)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_error(logger, "hydrate_profile", exc, warn_only=True)
 
 sheets_tracker = GoogleSheetsTracker(
     credentials_path=settings.google_sheets_credentials_path,
@@ -161,8 +165,8 @@ async def _telegram_poll_loop() -> None:
             )
             if outcomes:
                 _sync_telegram_outcomes_to_sheets(outcomes)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_error(logger, "telegram_poll_loop", exc, warn_only=True)
         await asyncio.sleep(5)
 
 
@@ -175,16 +179,44 @@ async def lifespan(_app: FastAPI):
         and "pytest" not in sys.modules
     ):
         task = asyncio.create_task(_telegram_poll_loop())
+    logger.info("op=startup | env=%s | storage=%s", settings.app_env, "postgres" if settings.database_url.startswith("postgres") else "sqlite")
     try:
         yield
     finally:
         if task is not None:
             task.cancel()
+        try:
+            store.close()
+        except Exception as exc:
+            log_error(logger, "shutdown_close_store", exc, warn_only=True)
+        logger.info("op=shutdown | status=clean")
 
 
 _cors_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 
 app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:10]
+    request.state.request_id = req_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = req_id
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", None)
+    log_error(logger, f"http:{request.method}:{request.url.path}", exc, context_id=req_id)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An unexpected internal error occurred. Please try again later.",
+            "request_id": req_id,
+        },
+    )
 
 
 @app.middleware("http")
@@ -237,17 +269,38 @@ class ApplyStatusRequest(BaseModel):
     status: str
 
 
+@app.get("/live")
+def liveness_check():
+    """Lightweight process liveness probe (zero DB/network calls)."""
+    return {"status": "alive"}
+
+
 @app.get("/health")
 def health_check():
+    """Basic application status without expensive DB queries."""
+    storage_kind = "postgres" if settings.database_url.startswith("postgres") else "sqlite"
     return {
         "status": "ok",
         "app": settings.app_name,
         "env": settings.app_env,
         "dry_run_emails": settings.dry_run_emails,
         "gemini_configured": bool(settings.gemini_api_key),
-        "storage": "sqlite",
+        "storage": storage_kind,
         "sheets_mode": "live" if sheets_tracker.is_live else "mock",
     }
+
+
+@app.get("/ready")
+def readiness_check():
+    """On-demand dependency readiness check (verifies DB connectivity)."""
+    try:
+        db_ok = store.ping()
+    except Exception as exc:
+        log_error(logger, "readiness_db_ping", exc)
+        db_ok = False
+    if not db_ok:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "database": "unreachable"})
+    return {"status": "ready", "database": "ok"}
 
 
 @app.get("/api/profile")
@@ -315,6 +368,16 @@ def evaluate_job(job: JobOpportunityInput):
 @app.post("/api/jobs/intake", response_model=IntakeResponse)
 def intake_and_persist_job(job: JobOpportunityInput):
     """Shared pipeline: evaluate, deduplicate-skip, score, merge in SQLite, research HR, and sync to Sheets."""
+    if _is_non_english(f"{job.job_title} {job.job_description}"):
+        translated_title, translated_desc = translate_job_to_english(
+            job.job_title,
+            job.job_description,
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            groq_api_key=settings.groq_api_key,
+            groq_model=settings.groq_model,
+        )
+        job = job.model_copy(update={"job_title": translated_title, "job_description": translated_desc})
     profile = get_active_profile()
     eligibility = evaluate_eligibility(job, profile)
     cross_key = compute_cross_portal_key(job.company, job.job_title)
@@ -880,14 +943,17 @@ def _send_telegram_status_ping(message: str) -> None:
     if not settings.telegram_bot_token or not settings.telegram_chat_id or "pytest" in sys.modules:
         return
     try:
-        import httpx
-        httpx.post(
+        resp = request_with_retry(
+            "POST",
             f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
+            max_attempts=2,
             json={"chat_id": settings.telegram_chat_id, "text": message},
             timeout=10,
         )
-    except Exception:
-        pass
+        if resp.status_code != 200:
+            logger.warning("op=telegram_status_ping | status=%d", resp.status_code)
+    except Exception as exc:
+        log_error(logger, "telegram_status_ping", exc, warn_only=True)
 
 
 @app.get("/api/discovery/status")
@@ -921,8 +987,19 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
         _automation_status["started_at"] = None
         _automation_status["workflow_name"] = None
         _send_telegram_status_ping("JobPilot AI Automation Stopped")
-    exec_status = "COMPLETED" if not report.inaccessible_sources else "COMPLETED_WITH_WARNINGS"
-    err_details = f"{len(report.inaccessible_sources)} inaccessible sources" if report.inaccessible_sources else ""
+    warnings: List[str] = []
+    if report.inaccessible_sources:
+        warnings.append(f"{len(report.inaccessible_sources)} inaccessible sources")
+    if report.jobs_failed:
+        warnings.append(f"{report.jobs_failed} failed jobs")
+
+    if report.jobs_fetched > 0 and report.jobs_failed == report.jobs_fetched:
+        exec_status = "FAILED"
+    elif warnings:
+        exec_status = "COMPLETED_WITH_WARNINGS"
+    else:
+        exec_status = "COMPLETED"
+    err_details = "; ".join(warnings)
     store.log_automation_run(
         execution_id=run_id,
         workflow_name="automation_2_multi_source_discovery",
@@ -946,12 +1023,12 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
 
     daily = get_daily_report()
     report_msg = (
-        f"JobPilot AI – Run & Daily Report ({run_id})\n"
-        f"- Jobs fetched: {report.jobs_fetched} (New: {report.jobs_inserted} | Duplicates: {report.jobs_merged})\n"
-        f"- Rejected this run: {report.jobs_rejected} | Score > 7.0: {report.jobs_above_threshold}\n"
+        f"JobPilot AI – Run & Daily Report ({run_id}) [{exec_status}]\n"
+        f"- Jobs fetched: {report.jobs_fetched} (New: {report.jobs_inserted} | Skipped/Dup: {report.jobs_merged} | Failed: {report.jobs_failed})\n"
+        f"- Rejected this run: {report.jobs_rejected} | Matching (>7.0): {report.jobs_above_threshold}\n"
         f"- Total discovered: {daily['jobs_discovered']} | Eligible: {daily['jobs_eligible']}\n"
         f"- Verified HR contacts: {daily['verified_hr_contacts']} | Pending approvals: {daily['pending_approvals']}\n"
-        f"- Emails approved & sent: {daily['emails_approved_and_sent']} | Failed: {daily['failed_operations']}"
+        f"- Emails approved & sent: {daily['emails_approved_and_sent']} | Failed ops: {daily['failed_operations']}"
     )
     _send_telegram_status_ping(report_msg)
 

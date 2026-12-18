@@ -8,12 +8,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import psycopg
 from psycopg.rows import dict_row
 
+from app.core.logging import get_logger, log_error
 from app.db.sqlite_store import (
     VALID_APPLY_STATUSES,
     VALID_JOB_ACTIONS,
     _utc_now_iso,
     compute_approval_content_hash,
 )
+
+logger = get_logger("db.postgres")
 
 
 class PostgresStore:
@@ -26,7 +29,13 @@ class PostgresStore:
         self._init_schema()
 
     def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self.database_url, row_factory=dict_row, autocommit=False)
+        return psycopg.connect(
+            self.database_url,
+            row_factory=dict_row,
+            autocommit=False,
+            connect_timeout=5,
+            application_name="jobpilot_ai",
+        )
 
     def _ensure_conn(self) -> psycopg.Connection:
         if self._conn is None or self._conn.closed:
@@ -57,22 +66,25 @@ class PostgresStore:
                     if commit:
                         conn.commit()
                     return result
-                except (psycopg.OperationalError, psycopg.InterfaceError):
+                except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
                     if attempt == 0:
+                        log_error(logger, "db_reconnect", exc, warn_only=True)
                         try:
                             if self._conn and not self._conn.closed:
                                 self._conn.close()
-                        except Exception:
-                            pass
+                        except Exception as close_exc:
+                            log_error(logger, "db_close_stale", close_exc, warn_only=True)
                         self._conn = self._connect()
                         continue
+                    log_error(logger, "db_query", exc)
                     raise
-                except Exception:
+                except Exception as exc:
+                    log_error(logger, "db_query", exc)
                     if self._conn and not self._conn.closed:
                         try:
                             self._conn.rollback()
-                        except Exception:
-                            pass
+                        except Exception as rb_exc:
+                            log_error(logger, "db_rollback", rb_exc, warn_only=True)
                     raise
 
     def _init_schema(self) -> None:
@@ -781,6 +793,11 @@ class PostgresStore:
         if not row:
             return None
         return json.loads(row["profile_json"])
+
+    def ping(self) -> bool:
+        """Lightweight connectivity check for /ready endpoint."""
+        row = self._run("SELECT 1 AS ok", fetch="one")
+        return bool(row and row.get("ok") == 1)
 
     def close(self) -> None:
         with self._lock:

@@ -42,6 +42,29 @@ _FOREIGN_VISA_BLOCKER_PATTERNS = [
     r"\bmust\s+be\s+authorized\s+to\s+work\b",
 ]
 
+_NON_ENGLISH_STOPWORDS = {
+    # German
+    "und", "für", "mit", "bei", "der", "die", "das", "ein", "eine", "einen", "einem",
+    "einer", "ist", "sind", "wir", "sie", "ihr", "ihre", "unser", "unsere", "unseren",
+    "über", "auf", "von", "zu", "zum", "zur", "als", "auch", "nicht", "oder", "sowie",
+    "durch", "nach", "aus", "im", "am", "an", "um", "werden", "wird", "haben", "hat",
+    "kann", "können", "aufgaben", "profil", "anforderungen", "bewerbung", "kenntnisse",
+    "erfahrung", "entwicklung", "zusammenarbeit", "verantwortung", "arbeitsweise",
+    # French / Spanish / Dutch common words
+    "avec", "pour", "dans", "nous", "vous", "sont", "une", "des", "les", "est",
+    "para", "con", "una", "los", "las", "por", "como", "sobre", "requisitos",
+    "met", "voor", "een", "van", "het", "zijn", "wij", "ervaring",
+}
+
+
+def _is_non_english(text: str) -> bool:
+    """Return True if the text appears to be written in a non-English language (e.g. German)."""
+    words = re.findall(r"[a-zäöüßéèêàáíóúñ]+", text.lower())
+    if len(words) < 12:
+        return False
+    hits = sum(1 for w in words if w in _NON_ENGLISH_STOPWORDS)
+    return hits >= 4 and (hits / len(words)) >= 0.08
+
 
 def _extract_experience_range(job: JobOpportunityInput) -> Tuple[Optional[float], Optional[float]]:
     if job.min_experience_years is not None or job.max_experience_years is not None:
