@@ -30,6 +30,7 @@ class SQLiteStore:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._init_schema()
 
     def _ensure_column(self, cur: sqlite3.Cursor, table: str, column: str, definition: str) -> None:
@@ -690,6 +691,11 @@ class SQLiteStore:
         if not row:
             return None
         return json.loads(row["profile_json"])
+
+    def ping(self) -> bool:
+        """Lightweight connectivity check for /ready endpoint."""
+        row = self._conn.execute("SELECT 1").fetchone()
+        return bool(row and row[0] == 1)
 
     def close(self) -> None:
         self._conn.close()

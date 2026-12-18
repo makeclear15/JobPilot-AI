@@ -8,11 +8,15 @@ from typing import Any, Callable, Dict, List, Optional
 import httpx
 from pydantic import BaseModel
 
+from app.core.http_retry import request_with_retry
+from app.core.logging import get_logger, log_error
 from app.db.sqlite_store import SQLiteStore
 from app.models.job import JobOpportunityInput, ScoringResult
 from app.models.profile import CandidateProfile, DEFAULT_PROFILE
 from app.services.email_generator import generate_application_email
 from app.services.gmail_service import send_approved_email
+
+logger = get_logger("services.approval_service")
 
 APPROVAL_ACTIONS: List[str] = [
     "APPROVE AND SEND",
@@ -51,7 +55,8 @@ def _coerce_profile(raw_profile: Any) -> CandidateProfile:
     if isinstance(raw_profile, dict):
         try:
             return CandidateProfile(**raw_profile)
-        except Exception:
+        except Exception as exc:
+            log_error(logger, "coerce_profile", exc, warn_only=True)
             return DEFAULT_PROFILE
     return DEFAULT_PROFILE
 
@@ -63,8 +68,8 @@ def _sync_sheets_safe(sheets_tracker: Any, method_name: str, record: Optional[Di
     if callable(fn):
         try:
             fn(record)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_error(logger, f"sheets_sync:{method_name}", exc, context_id=str(record.get("job_id") or ""), warn_only=True)
 
 
 def send_matching_jobs_summary(
@@ -472,12 +477,19 @@ def poll_telegram_callbacks_once(
     if not bot_token or not chat_id:
         return offset, []
 
-    resp = httpx.get(
-        f"https://api.telegram.org/bot{bot_token}/getUpdates",
-        params={"offset": offset, "timeout": 1, "allowed_updates": '["callback_query"]'},
-        timeout=10,
-    )
+    try:
+        resp = request_with_retry(
+            "GET",
+            f"https://api.telegram.org/bot{bot_token}/getUpdates",
+            max_attempts=2,
+            params={"offset": offset, "timeout": 1, "allowed_updates": '["callback_query"]'},
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log_error(logger, "telegram_get_updates", exc, warn_only=True)
+        return offset, []
     if resp.status_code != 200:
+        logger.warning("op=telegram_get_updates | status=%d", resp.status_code)
         return offset, []
 
     data = resp.json()
@@ -508,21 +520,31 @@ def poll_telegram_callbacks_once(
         )
         results.append(outcome)
 
-        httpx.post(
-            f"https://api.telegram.org/bot{bot_token}/answerCallbackQuery",
-            json={"callback_query_id": cq["id"], "text": f"{outcome.get('action', 'done')}: {outcome.get('status')}"},
-            timeout=10,
-        )
+        try:
+            request_with_retry(
+                "POST",
+                f"https://api.telegram.org/bot{bot_token}/answerCallbackQuery",
+                max_attempts=2,
+                json={"callback_query_id": cq["id"], "text": f"{outcome.get('action', 'done')}: {outcome.get('status')}"},
+                timeout=10,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_error(logger, "telegram_answer_callback", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
 
         # Rich card actions already post their own interactive cards on success
         if outcome.get("status") not in ("detail_sent", "approval_card_sent"):
-            httpx.post(
-                f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                json={
-                    "chat_id": chat_id,
-                    "text": f"JobPilot AI [{outcome.get('job_id')}]: {outcome.get('action')} -> {outcome.get('status')}",
-                },
-                timeout=10,
-            )
+            try:
+                request_with_retry(
+                    "POST",
+                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                    max_attempts=2,
+                    json={
+                        "chat_id": chat_id,
+                        "text": f"JobPilot AI [{outcome.get('job_id')}]: {outcome.get('action')} -> {outcome.get('status')}",
+                    },
+                    timeout=10,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log_error(logger, "telegram_send_outcome", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
 
     return next_offset, results
