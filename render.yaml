@@ -26,6 +26,14 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
+      - key: QUIZ_BOT_TOKEN
+        sync: false
+      - key: QUIZ_WEBHOOK_SECRET
+        sync: false
+      - key: QUIZ_BATCH_TIMES_IST
+        value: "10:30,13:30,16:30"
+      - key: QUIZ_BATCH_SIZE
+        value: "3"
       - key: HUNTER_API_KEY
         sync: false
       - key: SNOV_CLIENT_ID

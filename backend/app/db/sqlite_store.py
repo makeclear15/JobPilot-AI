@@ -144,6 +144,31 @@ class SQLiteStore:
                 credits_used INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS quiz_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_key TEXT,
+                topic TEXT NOT NULL,
+                difficulty TEXT NOT NULL,
+                question_hash TEXT NOT NULL,
+                question_text TEXT NOT NULL,
+                source TEXT NOT NULL,
+                sent_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_quiz_history_batch_key ON quiz_history(batch_key);
+
+            CREATE TABLE IF NOT EXISTS custom_quiz_topics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS automatic_quiz_topics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            );
             """
         )
         # Safe ALTER TABLE migrations for pre-existing databases
@@ -691,6 +716,125 @@ class SQLiteStore:
         if not row:
             return None
         return json.loads(row["profile_json"])
+
+    def has_quiz_batch_sent(self, batch_key: str) -> bool:
+        """Return True if at least one question for this scheduled batch_key was already recorded."""
+        if not batch_key:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM quiz_history WHERE batch_key = ? LIMIT 1",
+            (batch_key,),
+        ).fetchone()
+        return row is not None
+
+    def get_recent_quiz_questions(self, limit: int = 40) -> List[str]:
+        """Return most recent question texts so the quiz generator avoids repeats."""
+        rows = self._conn.execute(
+            "SELECT question_text FROM quiz_history ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [str(r["question_text"]) for r in rows]
+
+    def record_quiz_question(
+        self,
+        batch_key: Optional[str],
+        topic: str,
+        difficulty: str,
+        question_text: str,
+        source: str,
+    ) -> None:
+        """Persist a sent quiz question for deduplication and repeat avoidance."""
+        norm = " ".join((question_text or "").lower().split())
+        q_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        self._conn.execute(
+            """
+            INSERT INTO quiz_history (batch_key, topic, difficulty, question_hash, question_text, source, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (batch_key, topic, difficulty, q_hash, question_text, source, _utc_now_iso()),
+        )
+        self._conn.commit()
+
+    _QUIZ_TOPIC_TABLES = {
+        "custom": "custom_quiz_topics",
+        "automatic": "automatic_quiz_topics",
+    }
+
+    _DEFAULT_AUTOMATIC_QUIZ_TOPICS = [
+        ".NET",
+        "C#",
+        "ASP.NET Core",
+        "ASP.NET Web API",
+        ".NET MAUI",
+        "Angular",
+        "SQL Server",
+        "Entity Framework",
+        "REST APIs",
+        "JavaScript",
+        "Azure DevOps",
+        "Git",
+    ]
+
+    def _resolve_quiz_topic_table(self, list_type: str) -> str:
+        tbl = self._QUIZ_TOPIC_TABLES.get((list_type or "").strip().lower())
+        if not tbl:
+            raise ValueError(f"Unsupported quiz topic list type: {list_type}")
+        return tbl
+
+    def _ensure_default_automatic_quiz_topics(self) -> None:
+        row = self._conn.execute("SELECT COUNT(*) AS cnt FROM automatic_quiz_topics").fetchone()
+        if row and row["cnt"] > 0:
+            return
+        now_iso = _utc_now_iso()
+        for t in self._DEFAULT_AUTOMATIC_QUIZ_TOPICS:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO automatic_quiz_topics (topic, created_at) VALUES (?, ?)",
+                (t, now_iso),
+            )
+        self._conn.commit()
+
+    def list_quiz_topics(self, list_type: str) -> List[Dict[str, Any]]:
+        tbl = self._resolve_quiz_topic_table(list_type)
+        if tbl == "automatic_quiz_topics":
+            self._ensure_default_automatic_quiz_topics()
+        rows = self._conn.execute(f"SELECT id, topic, created_at FROM {tbl} ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def add_quiz_topic(self, list_type: str, topic: str) -> Dict[str, Any]:
+        tbl = self._resolve_quiz_topic_table(list_type)
+        clean = (topic or "").strip()
+        if not clean:
+            raise ValueError("Topic cannot be empty.")
+        now_iso = _utc_now_iso()
+        self._conn.execute(
+            f"INSERT OR IGNORE INTO {tbl} (topic, created_at) VALUES (?, ?)",
+            (clean, now_iso),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            f"SELECT id, topic, created_at FROM {tbl} WHERE LOWER(topic) = LOWER(?) LIMIT 1",
+            (clean,),
+        ).fetchone()
+        return dict(row) if row else {"id": None, "topic": clean, "created_at": now_iso}
+
+    def update_quiz_topic(self, list_type: str, item_id: int, topic: str) -> Optional[Dict[str, Any]]:
+        tbl = self._resolve_quiz_topic_table(list_type)
+        clean = (topic or "").strip()
+        if not clean:
+            raise ValueError("Topic cannot be empty.")
+        self._conn.execute(f"UPDATE {tbl} SET topic = ? WHERE id = ?", (clean, int(item_id)))
+        self._conn.commit()
+        row = self._conn.execute(
+            f"SELECT id, topic, created_at FROM {tbl} WHERE id = ?",
+            (int(item_id),),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def delete_quiz_topic(self, list_type: str, item_id: int) -> bool:
+        tbl = self._resolve_quiz_topic_table(list_type)
+        cur = self._conn.execute(f"DELETE FROM {tbl} WHERE id = ?", (int(item_id),))
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def ping(self) -> bool:
         """Lightweight connectivity check for /ready endpoint."""
