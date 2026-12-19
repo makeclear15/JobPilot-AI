@@ -30,7 +30,7 @@ def sanitize_untrusted_text(text: str) -> Tuple[str, bool]:
 def score_job_against_profile(
     job: JobOpportunityInput,
     profile: CandidateProfile = DEFAULT_PROFILE,
-    threshold: float = 7.0,
+    threshold: float = 6.0,
 ) -> ScoringResult:
     """Score an eligible job on a 0-10 weighted scale using verified profile facts only."""
     sanitized_jd, injection_detected = sanitize_untrusted_text(job.job_description)
