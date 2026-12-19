@@ -289,3 +289,31 @@ def test_run_quiz_batch_with_topic_override():
     assert len(captured_prompts) == 1
     assert captured_prompts[0].count('topic="Angular"') == 3
     store.close()
+
+
+def test_quiz_topic_tables_crud_and_seeding():
+    store = SQLiteStore(":memory:")
+    auto_initial = store.list_quiz_topics("automatic")
+    assert len(auto_initial) >= 10
+    assert any(t["topic"] == ".NET" for t in auto_initial)
+    assert any(t["topic"] == "Angular" for t in auto_initial)
+
+    assert store.list_quiz_topics("custom") == []
+
+    added = store.add_quiz_topic("custom", "System Design")
+    assert added["topic"] == "System Design"
+    assert len(store.list_quiz_topics("custom")) == 1
+
+    updated = store.update_quiz_topic("custom", added["id"], "Microservices")
+    assert updated is not None and updated["topic"] == "Microservices"
+
+    assert store.delete_quiz_topic("custom", added["id"]) is True
+    assert store.list_quiz_topics("custom") == []
+
+    # Invalid list type raises ValueError
+    try:
+        store.list_quiz_topics("unknown")
+        assert False, "Expected ValueError"
+    except ValueError:
+        pass
+    store.close()

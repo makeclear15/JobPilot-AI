@@ -462,6 +462,7 @@ def run_quiz_batch(
     source: str = "on_demand",
     batch_key: Optional[str] = None,
     topic: Optional[str] = None,
+    list_type: Optional[str] = None,
     groq_api_key: str = "",
     groq_model: str = "openai/gpt-oss-20b",
     gemini_api_key: str = "",
@@ -474,9 +475,25 @@ def run_quiz_batch(
         return {"status": "already_sent", "batch_key": batch_key, "sent_count": 0}
 
     clean_topic = (topic or "").strip() or None
+    skills_pool = list(profile.core_skills)
+    if not clean_topic and hasattr(store, "list_quiz_topics"):
+        target_list = list_type or ("automatic" if source == "scheduled" else "automatic")
+        try:
+            rows = store.list_quiz_topics(target_list)
+            extracted = [str(r.get("topic") or "").strip() for r in rows if str(r.get("topic") or "").strip()]
+            if extracted:
+                skills_pool = extracted
+            elif target_list == "custom":
+                auto_rows = store.list_quiz_topics("automatic")
+                auto_ext = [str(r.get("topic") or "").strip() for r in auto_rows if str(r.get("topic") or "").strip()]
+                if auto_ext:
+                    skills_pool = auto_ext
+        except Exception as exc:
+            log_error(logger, "quiz_load_topics", exc, warn_only=True)
+
     recent = store.get_recent_quiz_questions(limit=40)
     questions, mode = generate_quiz_questions(
-        profile.core_skills,
+        skills_pool,
         batch_size=batch_size,
         recent_questions=recent,
         groq_api_key=groq_api_key,

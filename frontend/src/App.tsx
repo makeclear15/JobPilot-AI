@@ -349,6 +349,11 @@ export default function App() {
   const [automationRunning, setAutomationRunning] = useState(false);
   const [quizTopic, setQuizTopic] = useState('');
   const [quizSending, setQuizSending] = useState(false);
+  const [customQuizTopics, setCustomQuizTopics] = useState<{ id: number; topic: string; created_at?: string }[]>([]);
+  const [autoQuizTopics, setAutoQuizTopics] = useState<{ id: number; topic: string; created_at?: string }[]>([]);
+  const [newCustomQuizTopic, setNewCustomQuizTopic] = useState('');
+  const [newAutoQuizTopic, setNewAutoQuizTopic] = useState('');
+  const [editingQuizTopic, setEditingQuizTopic] = useState<{ listType: 'custom' | 'automatic'; id: number; topic: string } | null>(null);
 
   // Profile dual edit state
   const [editingProfileField, setEditingProfileField] = useState<keyof ProfileFormState | null>(null);
@@ -450,6 +455,8 @@ export default function App() {
       safeFetchJson(`${API}/api/hr/contacts`),
       safeFetchJson(`${API}/api/watchlist`),
       safeFetchJson(`${API}/api/snov/usage`),
+      safeFetchJson(`${API}/api/quiz/topics/custom`),
+      safeFetchJson(`${API}/api/quiz/topics/automatic`),
     ]);
 
     const val = <T,>(idx: number): T | undefined =>
@@ -465,6 +472,10 @@ export default function App() {
     const hrs = val<any[]>(7);
     const wl = val<any[]>(8);
     const snov = val<any>(9);
+    const cqt = val<{ id: number; topic: string; created_at?: string }[]>(10);
+    const aqt = val<{ id: number; topic: string; created_at?: string }[]>(11);
+    if (cqt) setCustomQuizTopics(cqt);
+    if (aqt) setAutoQuizTopics(aqt);
 
     const anySucceeded = results.some((item) => item.status === 'fulfilled');
     if (anySucceeded) {
@@ -833,28 +844,80 @@ export default function App() {
     refreshAll();
   };
 
-  const sendQuizNow = async () => {
+  const sendQuizNow = async (overrideTopic?: string) => {
     if (quizSending) return;
     setQuizSending(true);
     try {
-      const topicVal = quizTopic.trim();
+      const topicVal = (overrideTopic !== undefined ? overrideTopic : quizTopic).trim();
       const res = await fetch(`${API}/api/quiz/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: topicVal || null }),
+        body: JSON.stringify({ topic: topicVal || null, list_type: 'custom' }),
       });
       const data = await res.json();
       if (!res.ok) {
         setStatusMsg(`Quiz trigger failed: ${data.detail || res.statusText}`);
         return;
       }
-      const topicLabel = topicVal ? ` (${topicVal})` : ' (Random)';
+      const topicLabel = topicVal ? ` (${topicVal})` : ' (Custom List / Random)';
       setStatusMsg(`Sent ${data.sent_count ?? 0} quiz MCQ(s)${topicLabel} to @jobpilot_quiz_bot via ${data.mode || 'ai'}.`);
     } catch (err: any) {
       setStatusMsg(`Quiz trigger error: ${err?.message || String(err)}`);
     } finally {
       setQuizSending(false);
     }
+  };
+
+  const addQuizTopic = async (listType: 'custom' | 'automatic') => {
+    const raw = listType === 'custom' ? newCustomQuizTopic : newAutoQuizTopic;
+    const topic = raw.trim();
+    if (!topic) return;
+    const res = await fetch(`${API}/api/quiz/topics/${listType}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Could not add topic: ${data.detail || res.statusText}`);
+      return;
+    }
+    if (listType === 'custom') setNewCustomQuizTopic('');
+    else setNewAutoQuizTopic('');
+    setStatusMsg(`Added "${topic}" to ${listType === 'custom' ? 'Custom' : 'Automatic'} Quiz List.`);
+    refreshAll();
+  };
+
+  const saveEditedQuizTopic = async () => {
+    if (!editingQuizTopic) return;
+    const topic = editingQuizTopic.topic.trim();
+    if (!topic) return;
+    const res = await fetch(`${API}/api/quiz/topics/${editingQuizTopic.listType}/${editingQuizTopic.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Could not update topic: ${data.detail || res.statusText}`);
+      return;
+    }
+    setEditingQuizTopic(null);
+    setStatusMsg(`Updated quiz topic to "${topic}".`);
+    refreshAll();
+  };
+
+  const removeQuizTopic = async (listType: 'custom' | 'automatic', itemId: number) => {
+    const res = await fetch(`${API}/api/quiz/topics/${listType}/${itemId}`, { method: 'DELETE' });
+    if (!res.ok) {
+      setStatusMsg('Could not delete quiz topic.');
+      return;
+    }
+    if (editingQuizTopic?.listType === listType && editingQuizTopic?.id === itemId) {
+      setEditingQuizTopic(null);
+    }
+    setStatusMsg(`Removed topic from ${listType === 'custom' ? 'Custom' : 'Automatic'} Quiz List.`);
+    refreshAll();
   };
 
   const findHRForJob = async (jobId: string) => {
@@ -2527,31 +2590,21 @@ export default function App() {
                   <span>JobPilot Quiz Bot (@jobpilot_quiz_bot)</span>
                 </div>
                 <p className="label" style={{ marginTop: 0, marginBottom: '0.6rem', color: '#64748b' }}>
-                  Scheduled automatically at 10:30 AM, 1:30 PM &amp; 4:30 PM IST (3 random MCQs per batch). Trigger an on-demand batch below — leave topic blank for random skills or enter a specific domain/topic.
+                  Automatic schedule uses the <strong>Automatic Quiz List</strong> at 10:30 AM, 1:30 PM &amp; 4:30 PM IST (3 MCQs/batch). Web trigger uses the <strong>Custom Quiz List</strong> (or any topic you type below).
                 </p>
-                <div className="actions-row" style={{ flexWrap: 'wrap' }}>
+                <div className="actions-row" style={{ flexWrap: 'wrap', marginBottom: '1rem' }}>
                   <input
                     list="quiz-topic-suggestions"
                     style={{ width: '240px', margin: 0 }}
-                    placeholder="Topic/Domain (blank = Random)"
+                    placeholder="Topic/Domain (blank = Custom List)"
                     value={quizTopic}
                     onChange={(e) => setQuizTopic(e.target.value)}
                   />
                   <datalist id="quiz-topic-suggestions">
                     {Array.from(
                       new Set([
-                        '.NET',
-                        'C#',
-                        'ASP.NET Core',
-                        'ASP.NET Web API',
-                        '.NET MAUI',
-                        'Angular',
-                        'SQL Server',
-                        'Entity Framework',
-                        'REST APIs',
-                        'JavaScript',
-                        'Azure DevOps',
-                        'Git',
+                        ...customQuizTopics.map((t) => t.topic),
+                        ...autoQuizTopics.map((t) => t.topic),
                         ...(profileForm.skills
                           ? profileForm.skills.split(',').map((s) => s.trim()).filter(Boolean)
                           : []),
@@ -2560,7 +2613,7 @@ export default function App() {
                       <option key={skill} value={skill} />
                     ))}
                   </datalist>
-                  <button className="btn primary" onClick={sendQuizNow} disabled={quizSending}>
+                  <button className="btn primary" onClick={() => sendQuizNow()} disabled={quizSending}>
                     {quizSending ? 'Sending Quiz...' : '🎯 Send Quiz to Telegram (3 MCQs)'}
                   </button>
                   {quizTopic && (
@@ -2568,6 +2621,121 @@ export default function App() {
                       Clear Topic
                     </button>
                   )}
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
+                  {/* Table 1: Custom Quiz List (used on Web) */}
+                  <div>
+                    <div className="section-title" style={{ marginBottom: '0.5rem' }}>
+                      <span>Custom Quiz List — Web ({customQuizTopics.length})</span>
+                    </div>
+                    <div className="actions-row" style={{ marginBottom: '0.5rem' }}>
+                      <input
+                        style={{ flex: 1, margin: 0 }}
+                        placeholder="Add custom topic (e.g. System Design)"
+                        value={newCustomQuizTopic}
+                        onChange={(e) => setNewCustomQuizTopic(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && addQuizTopic('custom')}
+                      />
+                      <button className="btn sm primary" onClick={() => addQuizTopic('custom')}>Add</button>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead><tr><th>Topic / Domain</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {customQuizTopics.length === 0 ? (
+                            <tr><td colSpan={2} style={{ textAlign: 'center', color: '#64748b' }}>No custom topics yet — add one above.</td></tr>
+                          ) : customQuizTopics.map((item) => {
+                            const isEditing = editingQuizTopic?.listType === 'custom' && editingQuizTopic?.id === item.id;
+                            return (
+                              <tr key={item.id}>
+                                <td>
+                                  {isEditing ? (
+                                    <input
+                                      style={{ width: '100%', margin: 0 }}
+                                      value={editingQuizTopic.topic}
+                                      onChange={(e) => setEditingQuizTopic({ ...editingQuizTopic, topic: e.target.value })}
+                                      onKeyDown={(e) => e.key === 'Enter' && saveEditedQuizTopic()}
+                                    />
+                                  ) : item.topic}
+                                </td>
+                                <td style={{ whiteSpace: 'nowrap' }}>
+                                  {isEditing ? (
+                                    <>
+                                      <button className="btn sm primary" onClick={saveEditedQuizTopic}>Save</button>{' '}
+                                      <button className="btn sm" onClick={() => setEditingQuizTopic(null)}>Cancel</button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button className="btn sm primary" onClick={() => sendQuizNow(item.topic)} disabled={quizSending}>Send</button>{' '}
+                                      <button className="btn sm" onClick={() => setEditingQuizTopic({ listType: 'custom', id: item.id, topic: item.topic })}>Edit</button>{' '}
+                                      <button className="btn sm danger" onClick={() => removeQuizTopic('custom', item.id)}>Delete</button>
+                                    </>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Table 2: Automatic Quiz List (10:30, 1:30, 4:30 IST) */}
+                  <div>
+                    <div className="section-title" style={{ marginBottom: '0.5rem' }}>
+                      <span>Automatic Quiz List — 10:30 / 1:30 / 4:30 IST ({autoQuizTopics.length})</span>
+                    </div>
+                    <div className="actions-row" style={{ marginBottom: '0.5rem' }}>
+                      <input
+                        style={{ flex: 1, margin: 0 }}
+                        placeholder="Add auto topic (e.g. Docker)"
+                        value={newAutoQuizTopic}
+                        onChange={(e) => setNewAutoQuizTopic(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && addQuizTopic('automatic')}
+                      />
+                      <button className="btn sm primary" onClick={() => addQuizTopic('automatic')}>Add</button>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead><tr><th>Topic / Domain</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {autoQuizTopics.length === 0 ? (
+                            <tr><td colSpan={2} style={{ textAlign: 'center', color: '#64748b' }}>No automatic topics configured.</td></tr>
+                          ) : autoQuizTopics.map((item) => {
+                            const isEditing = editingQuizTopic?.listType === 'automatic' && editingQuizTopic?.id === item.id;
+                            return (
+                              <tr key={item.id}>
+                                <td>
+                                  {isEditing ? (
+                                    <input
+                                      style={{ width: '100%', margin: 0 }}
+                                      value={editingQuizTopic.topic}
+                                      onChange={(e) => setEditingQuizTopic({ ...editingQuizTopic, topic: e.target.value })}
+                                      onKeyDown={(e) => e.key === 'Enter' && saveEditedQuizTopic()}
+                                    />
+                                  ) : item.topic}
+                                </td>
+                                <td style={{ whiteSpace: 'nowrap' }}>
+                                  {isEditing ? (
+                                    <>
+                                      <button className="btn sm primary" onClick={saveEditedQuizTopic}>Save</button>{' '}
+                                      <button className="btn sm" onClick={() => setEditingQuizTopic(null)}>Cancel</button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button className="btn sm" onClick={() => setEditingQuizTopic({ listType: 'automatic', id: item.id, topic: item.topic })}>Edit</button>{' '}
+                                      <button className="btn sm danger" onClick={() => removeQuizTopic('automatic', item.id)}>Delete</button>
+                                    </>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
                 </div>
               </div>
 

@@ -826,6 +826,11 @@ class QuizWebhookRegisterRequest(BaseModel):
 
 class TriggerQuizRequest(BaseModel):
     topic: Optional[str] = None
+    list_type: Optional[str] = None
+
+
+class QuizTopicRequest(BaseModel):
+    topic: str
 
 
 @app.post("/webhooks/quiz-telegram")
@@ -858,6 +863,41 @@ async def quiz_telegram_webhook(request: Request):
     return {"ok": True, **result}
 
 
+@app.get("/api/quiz/topics/{list_type}")
+def get_quiz_topics(list_type: str) -> List[Dict[str, Any]]:
+    try:
+        return store.list_quiz_topics(list_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/quiz/topics/{list_type}")
+def add_quiz_topic_item(list_type: str, req: QuizTopicRequest) -> Dict[str, Any]:
+    try:
+        return store.add_quiz_topic(list_type, req.topic)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/quiz/topics/{list_type}/{item_id}")
+def update_quiz_topic_item(list_type: str, item_id: int, req: QuizTopicRequest) -> Dict[str, Any]:
+    try:
+        updated = store.update_quiz_topic(list_type, item_id, req.topic)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Quiz topic not found.")
+    return updated
+
+
+@app.delete("/api/quiz/topics/{list_type}/{item_id}")
+def delete_quiz_topic_item(list_type: str, item_id: int) -> Dict[str, Any]:
+    try:
+        return {"deleted": store.delete_quiz_topic(list_type, item_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/quiz/send")
 def trigger_quiz_batch(req: Optional[TriggerQuizRequest] = None):
     """Manually send one batch of random (or topic-specific) interview MCQs to Telegram."""
@@ -872,6 +912,7 @@ def trigger_quiz_batch(req: Optional[TriggerQuizRequest] = None):
         source="on_demand",
         batch_key=None,
         topic=req.topic if req else None,
+        list_type=req.list_type if req else "custom",
         groq_api_key=settings.groq_api_key,
         groq_model=settings.groq_model,
         gemini_api_key=settings.gemini_api_key,
