@@ -347,6 +347,8 @@ export default function App() {
   const [autoTo, setAutoTo] = useState('');
   const [autoSort, setAutoSort] = useState<SortOrder>('desc');
   const [automationRunning, setAutomationRunning] = useState(false);
+  const [quizTopic, setQuizTopic] = useState('');
+  const [quizSending, setQuizSending] = useState(false);
 
   // Profile dual edit state
   const [editingProfileField, setEditingProfileField] = useState<keyof ProfileFormState | null>(null);
@@ -829,6 +831,30 @@ export default function App() {
     const data = await res.json();
     setStatusMsg(`Synced ${data.processed} Telegram button click(s).`);
     refreshAll();
+  };
+
+  const sendQuizNow = async () => {
+    if (quizSending) return;
+    setQuizSending(true);
+    try {
+      const topicVal = quizTopic.trim();
+      const res = await fetch(`${API}/api/quiz/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: topicVal || null }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(`Quiz trigger failed: ${data.detail || res.statusText}`);
+        return;
+      }
+      const topicLabel = topicVal ? ` (${topicVal})` : ' (Random)';
+      setStatusMsg(`Sent ${data.sent_count ?? 0} quiz MCQ(s)${topicLabel} to @jobpilot_quiz_bot via ${data.mode || 'ai'}.`);
+    } catch (err: any) {
+      setStatusMsg(`Quiz trigger error: ${err?.message || String(err)}`);
+    } finally {
+      setQuizSending(false);
+    }
   };
 
   const findHRForJob = async (jobId: string) => {
@@ -2494,6 +2520,55 @@ export default function App() {
                     </span>
                   </p>
                 )}
+              </div>
+
+              <div className="card" style={{ marginBottom: '1rem' }}>
+                <div className="section-title">
+                  <span>JobPilot Quiz Bot (@jobpilot_quiz_bot)</span>
+                </div>
+                <p className="label" style={{ marginTop: 0, marginBottom: '0.6rem', color: '#64748b' }}>
+                  Scheduled automatically at 10:30 AM, 1:30 PM &amp; 4:30 PM IST (3 random MCQs per batch). Trigger an on-demand batch below — leave topic blank for random skills or enter a specific domain/topic.
+                </p>
+                <div className="actions-row" style={{ flexWrap: 'wrap' }}>
+                  <input
+                    list="quiz-topic-suggestions"
+                    style={{ width: '240px', margin: 0 }}
+                    placeholder="Topic/Domain (blank = Random)"
+                    value={quizTopic}
+                    onChange={(e) => setQuizTopic(e.target.value)}
+                  />
+                  <datalist id="quiz-topic-suggestions">
+                    {Array.from(
+                      new Set([
+                        '.NET',
+                        'C#',
+                        'ASP.NET Core',
+                        'ASP.NET Web API',
+                        '.NET MAUI',
+                        'Angular',
+                        'SQL Server',
+                        'Entity Framework',
+                        'REST APIs',
+                        'JavaScript',
+                        'Azure DevOps',
+                        'Git',
+                        ...(profileForm.skills
+                          ? profileForm.skills.split(',').map((s) => s.trim()).filter(Boolean)
+                          : []),
+                      ])
+                    ).map((skill) => (
+                      <option key={skill} value={skill} />
+                    ))}
+                  </datalist>
+                  <button className="btn primary" onClick={sendQuizNow} disabled={quizSending}>
+                    {quizSending ? 'Sending Quiz...' : '🎯 Send Quiz to Telegram (3 MCQs)'}
+                  </button>
+                  {quizTopic && (
+                    <button className="btn" onClick={() => setQuizTopic('')} disabled={quizSending}>
+                      Clear Topic
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="card">

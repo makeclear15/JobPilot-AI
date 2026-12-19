@@ -248,3 +248,44 @@ def test_webhook_endpoint_secret_validation():
         app_main.settings.quiz_webhook_secret = orig_secret
         app_main.settings.quiz_bot_token = orig_token
         app_main.settings.telegram_chat_id = orig_chat
+
+
+def test_run_quiz_batch_with_topic_override():
+    store = SQLiteStore(":memory:")
+    captured_prompts = []
+
+    def _capture(prompt: str) -> str:
+        captured_prompts.append(prompt)
+        return json.dumps(
+            {
+                "questions": [
+                    {
+                        "topic": "Angular",
+                        "difficulty": "easy",
+                        "question": f"Angular question {i}?",
+                        "options": ["Right", "Wrong 1", "Wrong 2", "Wrong 3"],
+                        "correct_option_id": 0,
+                        "explanation": "Explanation text.",
+                    }
+                    for i in range(1, 4)
+                ]
+            }
+        )
+
+    res = run_quiz_batch(
+        store,
+        DEFAULT_PROFILE,
+        bot_token="",
+        chat_id="",
+        batch_size=3,
+        source="on_demand",
+        topic="Angular",
+        deliver_live=False,
+        llm_callable=_capture,
+    )
+    assert res["status"] == "sent"
+    assert res["topic"] == "Angular"
+    assert res["sent_count"] == 3
+    assert len(captured_prompts) == 1
+    assert captured_prompts[0].count('topic="Angular"') == 3
+    store.close()

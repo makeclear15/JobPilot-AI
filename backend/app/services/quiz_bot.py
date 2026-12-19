@@ -178,19 +178,24 @@ def pick_topics_and_difficulties(
     skills: List[str],
     batch_size: int = 3,
     rng: Optional[random.Random] = None,
+    topic_override: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
-    """Select distinct random skills paired with rotated easy/medium/hard difficulty."""
+    """Select distinct random skills (or a specific requested topic) paired with rotated difficulty."""
+    r = rng or random
+    count = max(1, int(batch_size))
+    diffs = list(DIFFICULTY_ROTATION)
+    r.shuffle(diffs)
+    forced = (topic_override or "").strip()
+    if forced:
+        return [(forced, diffs[i % len(diffs)]) for i in range(count)]
+
     pool = [s.strip() for s in (skills or []) if s and s.strip()]
     if not pool:
         pool = list(DEFAULT_PROFILE.core_skills)
-    r = rng or random
-    count = max(1, int(batch_size))
     if len(pool) >= count:
         chosen = r.sample(pool, count)
     else:
         chosen = [r.choice(pool) for _ in range(count)]
-    diffs = list(DIFFICULTY_ROTATION)
-    r.shuffle(diffs)
     return [(topic, diffs[i % len(diffs)]) for i, topic in enumerate(chosen)]
 
 
@@ -279,14 +284,21 @@ def _fallback_questions(
     count: int,
     recent_questions: List[str],
     rng: Optional[random.Random] = None,
+    topic_override: Optional[str] = None,
 ) -> List[QuizQuestion]:
     r = rng or random
     recent_lower = {" ".join(q.lower().split()) for q in recent_questions}
+    forced = (topic_override or "").strip().lower()
+    base_pool = list(_FALLBACK_BANK)
+    if forced:
+        matched = [item for item in base_pool if forced in item["topic"].lower() or forced in item["question"].lower()]
+        if matched:
+            base_pool = matched + [item for item in base_pool if item not in matched]
     fresh = [
-        item for item in _FALLBACK_BANK
+        item for item in base_pool
         if " ".join(item["question"].lower().split()) not in recent_lower
     ]
-    pool = fresh if len(fresh) >= count else list(_FALLBACK_BANK)
+    pool = fresh if len(fresh) >= count else base_pool
     chosen = r.sample(pool, min(count, len(pool)))
     return [shuffle_question_options(normalize_quiz_question(QuizQuestion(**item)), r) for item in chosen]
 
@@ -301,10 +313,11 @@ def generate_quiz_questions(
     gemini_model: str = "gemini-3.5-flash-lite",
     llm_callable: Optional[Callable[[str], str]] = None,
     rng: Optional[random.Random] = None,
+    topic: Optional[str] = None,
 ) -> Tuple[List[QuizQuestion], str]:
     """Generate `batch_size` interview MCQs via Groq -> Gemini -> built-in fallback."""
     recent = recent_questions or []
-    pairs = pick_topics_and_difficulties(skills, batch_size=batch_size, rng=rng)
+    pairs = pick_topics_and_difficulties(skills, batch_size=batch_size, rng=rng, topic_override=topic)
     prompt = _build_quiz_prompt(pairs, recent)
 
     if llm_callable is not None:
@@ -333,7 +346,7 @@ def generate_quiz_questions(
         except Exception as exc:
             log_error(logger, "quiz_gemini_generate", exc, warn_only=True)
 
-    return _fallback_questions(batch_size, recent, rng=rng), "fallback_bank"
+    return _fallback_questions(batch_size, recent, rng=rng, topic_override=topic), "fallback_bank"
 
 
 def parse_batch_times_ist(raw: str) -> List[Tuple[int, int]]:
@@ -448,6 +461,7 @@ def run_quiz_batch(
     batch_size: int = 3,
     source: str = "on_demand",
     batch_key: Optional[str] = None,
+    topic: Optional[str] = None,
     groq_api_key: str = "",
     groq_model: str = "openai/gpt-oss-20b",
     gemini_api_key: str = "",
@@ -459,6 +473,7 @@ def run_quiz_batch(
     if source == "scheduled" and batch_key and store.has_quiz_batch_sent(batch_key):
         return {"status": "already_sent", "batch_key": batch_key, "sent_count": 0}
 
+    clean_topic = (topic or "").strip() or None
     recent = store.get_recent_quiz_questions(limit=40)
     questions, mode = generate_quiz_questions(
         profile.core_skills,
@@ -469,6 +484,7 @@ def run_quiz_batch(
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
         llm_callable=llm_callable,
+        topic=clean_topic,
     )
 
     sent_count = 0
@@ -491,13 +507,19 @@ def run_quiz_batch(
             sent_count += 1
 
     if deliver_live and sent_count > 0 and bot_token and chat_id:
-        lbl = f"Scheduled quiz ({batch_key.split('_', 1)[1]} IST)" if (source == "scheduled" and batch_key and "_" in batch_key) else "On-demand quiz ready"
+        if source == "scheduled" and batch_key and "_" in batch_key:
+            lbl = f"Scheduled quiz ({batch_key.split('_', 1)[1]} IST)"
+        elif clean_topic:
+            lbl = f"On-demand quiz ({clean_topic}) ready"
+        else:
+            lbl = "On-demand quiz ready"
         send_quiz_footer(bot_token, chat_id, label=lbl)
 
     return {
         "status": "sent" if sent_count > 0 else "failed",
         "source": source,
         "batch_key": batch_key,
+        "topic": clean_topic,
         "mode": mode,
         "requested_count": total,
         "sent_count": sent_count,

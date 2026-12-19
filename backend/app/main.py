@@ -824,6 +824,10 @@ class QuizWebhookRegisterRequest(BaseModel):
     webhook_url: str
 
 
+class TriggerQuizRequest(BaseModel):
+    topic: Optional[str] = None
+
+
 @app.post("/webhooks/quiz-telegram")
 async def quiz_telegram_webhook(request: Request):
     """Telegram webhook endpoint for JobPilot Quiz bot (outside /api/* so mobile /quiz wakes Render)."""
@@ -855,8 +859,8 @@ async def quiz_telegram_webhook(request: Request):
 
 
 @app.post("/api/quiz/send")
-def trigger_quiz_batch():
-    """Manually send one batch of random interview MCQs to Telegram."""
+def trigger_quiz_batch(req: Optional[TriggerQuizRequest] = None):
+    """Manually send one batch of random (or topic-specific) interview MCQs to Telegram."""
     if not settings.quiz_bot_token or not settings.telegram_chat_id:
         raise HTTPException(status_code=400, detail="QUIZ_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured.")
     return run_quiz_batch(
@@ -867,6 +871,7 @@ def trigger_quiz_batch():
         batch_size=settings.quiz_batch_size,
         source="on_demand",
         batch_key=None,
+        topic=req.topic if req else None,
         groq_api_key=settings.groq_api_key,
         groq_model=settings.groq_model,
         gemini_api_key=settings.gemini_api_key,
