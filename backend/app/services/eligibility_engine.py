@@ -63,7 +63,7 @@ def _is_non_english(text: str) -> bool:
     if len(words) < 12:
         return False
     hits = sum(1 for w in words if w in _NON_ENGLISH_STOPWORDS)
-    return hits >= 4 and (hits / len(words)) >= 0.08
+    return hits >= 4 and (hits / len(words)) >= 0.05
 
 
 def _extract_experience_range(job: JobOpportunityInput) -> Tuple[Optional[float], Optional[float]]:

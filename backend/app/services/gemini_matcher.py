@@ -86,7 +86,7 @@ def evaluate_with_gemini_and_retry(
     profile: CandidateProfile = DEFAULT_PROFILE,
     api_key: str = "",
     model: str = "gemini-3.5-flash-lite",
-    threshold: float = 7.0,
+    threshold: float = 6.0,
     max_retries: int = 3,
     base_delay_seconds: float = 0.5,
     llm_callable: Optional[Callable[[str, str, str], str]] = None,
@@ -153,7 +153,7 @@ def translate_job_to_english(
     job_title: str,
     job_description: str,
     api_key: Optional[str] = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
     groq_api_key: Optional[str] = None,
     groq_model: str = "openai/gpt-oss-20b",
 ) -> tuple[str, str]:
@@ -197,9 +197,24 @@ def translate_job_to_english(
             interaction = client.interactions.create(
                 model=model,
                 input=prompt,
-                response_mime_type="application/json",
+                store=False,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "job_title": {"type": "string"},
+                            "job_description": {"type": "string"},
+                        },
+                        "required": ["job_title", "job_description"],
+                    },
+                },
             )
-            data = json.loads(interaction.outputs[-1].text)
+            raw_text = (interaction.output_text or "").strip()
+            if raw_text.startswith("```"):
+                raw_text = raw_text.strip("`").removeprefix("json").strip()
+            data = json.loads(raw_text)
             return str(data.get("job_title") or job_title), str(data.get("job_description") or job_description)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Gemini translation failed (%s); keeping original text.", exc)

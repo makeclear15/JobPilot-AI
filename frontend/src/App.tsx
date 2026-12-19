@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const API = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const TOKEN_KEY = 'jobpilot_admin_token';
+const CACHE_KEY = 'jobpilot_dashboard_cache_v1';
+const SCORE_THRESHOLD = 6.0;
 let _onUnauthorized: (() => void) | null = null;
 
 const _origFetch = window.fetch.bind(window);
@@ -38,6 +40,10 @@ type Page =
 
 type SortOrder = 'desc' | 'asc';
 type HrFilter = 'all' | 'no_hr' | 'with_hr';
+type SearchCategory = 'company' | 'role' | 'source';
+type LinkedInIntakeMode = 'single' | 'upload' | 'gemini';
+type BulkRow = { post_url: string; post_text: string };
+type BulkResult = { url: string; status: string; score?: number | null; detail?: string };
 
 interface JobRecord {
   job_id: string;
@@ -163,14 +169,63 @@ const inDateRange = (iso: string | undefined, fromVal: string, toVal: string): b
   const ts = new Date(iso).getTime();
   if (Number.isNaN(ts)) return false;
   if (fromVal) {
-    const fromTs = new Date(fromVal).getTime();
+    const fromTs = new Date(`${fromVal}T00:00:00`).getTime();
     if (!Number.isNaN(fromTs) && ts < fromTs) return false;
   }
   if (toVal) {
-    const toTs = new Date(toVal).getTime();
-    if (!Number.isNaN(toTs) && ts > toTs + 59999) return false;
+    const toTs = new Date(`${toVal}T23:59:59.999`).getTime();
+    if (!Number.isNaN(toTs) && ts > toTs) return false;
   }
   return true;
+};
+
+const parseGeminiBulkInput = (raw: string): BulkRow[] => {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const cleaned = trimmed.replace(/^```(?:json|csv|tsv)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  // Try JSON array first
+  if (cleaned.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item: any) => ({
+            post_url: String(item.post_url || item.url || item.link || item.linkedin_url || '').trim(),
+            post_text: String(item.post_text || item.description || item.post_description || item.text || '').trim(),
+          }))
+          .filter((r) => r.post_url || r.post_text);
+      }
+    } catch {
+      // fall through to CSV/TSV
+    }
+  }
+  // Fallback: TSV or CSV lines
+  const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return [];
+  const rows: BulkRow[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i === 0 && /^(url|link|linkedin)/i.test(line) && /(desc|text|body)/i.test(line)) continue;
+    let url = '';
+    let desc = '';
+    if (line.includes('\t')) {
+      const parts = line.split('\t');
+      url = (parts[0] || '').trim();
+      desc = parts.slice(1).join(' ').trim();
+    } else {
+      const commaIdx = line.indexOf(',');
+      if (commaIdx > -1) {
+        url = line.slice(0, commaIdx).replace(/^"|"$/g, '').trim();
+        desc = line.slice(commaIdx + 1).replace(/^"|"$/g, '').trim();
+      } else if (line.startsWith('http')) {
+        url = line;
+      } else {
+        desc = line;
+      }
+    }
+    if (url || desc) rows.push({ post_url: url, post_text: desc });
+  }
+  return rows;
 };
 
 const sortByDate = <T,>(items: T[], getDate: (item: T) => string | undefined, order: SortOrder): T[] => {
@@ -253,6 +308,17 @@ export default function App() {
 
   const [liUrl, setLiUrl] = useState('');
   const [liText, setLiText] = useState('');
+  const [liMode, setLiMode] = useState<LinkedInIntakeMode>('single');
+  const [liBulkText, setLiBulkText] = useState('');
+  const [liBulkRows, setLiBulkRows] = useState<BulkRow[]>([]);
+  const [liBulkRunning, setLiBulkRunning] = useState(false);
+  const [liBulkProgress, setLiBulkProgress] = useState({ done: 0, total: 0, accepted: 0, review: 0, rejected: 0, failed: 0 });
+  const [liBulkResults, setLiBulkResults] = useState<BulkResult[]>([]);
+  const bulkFileRef = useRef<HTMLInputElement | null>(null);
+
+  const [backendWaking, setBackendWaking] = useState(false);
+  const [wakeAttempt, setWakeAttempt] = useState(0);
+  const [usingCache, setUsingCache] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [auto1Enabled, setAuto1Enabled] = useState(true);
   const [auto2Enabled, setAuto2Enabled] = useState(true);
@@ -260,16 +326,32 @@ export default function App() {
   // Filters & sorting
   const [discFrom, setDiscFrom] = useState('');
   const [discTo, setDiscTo] = useState('');
+  const [discSearchCat, setDiscSearchCat] = useState<SearchCategory>('company');
+  const [discSearch, setDiscSearch] = useState('');
+  const [discEligibility, setDiscEligibility] = useState('all');
+  const [discScoreFilter, setDiscScoreFilter] = useState('all');
+
   const [appFrom, setAppFrom] = useState('');
   const [appTo, setAppTo] = useState('');
   const [appSort, setAppSort] = useState<SortOrder>('desc');
+  const [appSearchCat, setAppSearchCat] = useState<SearchCategory>('company');
+  const [appSearch, setAppSearch] = useState('');
+
   const [trackFrom, setTrackFrom] = useState('');
   const [trackTo, setTrackTo] = useState('');
   const [trackSort, setTrackSort] = useState<SortOrder>('desc');
+  const [trackSearchCat, setTrackSearchCat] = useState<SearchCategory>('company');
+  const [trackSearch, setTrackSearch] = useState('');
+
   const [autoFrom, setAutoFrom] = useState('');
   const [autoTo, setAutoTo] = useState('');
   const [autoSort, setAutoSort] = useState<SortOrder>('desc');
   const [automationRunning, setAutomationRunning] = useState(false);
+
+  // Profile dual edit state
+  const [editingProfileField, setEditingProfileField] = useState<keyof ProfileFormState | null>(null);
+  const [inlineProfileVal, setInlineProfileVal] = useState('');
+  const [showFullProfileForm, setShowFullProfileForm] = useState(false);
 
   // HR Contact Intelligence, ATS Watchlist & Snov.io quota
   const [hrContacts, setHrContacts] = useState<any[]>([]);
@@ -348,44 +430,148 @@ export default function App() {
     }
   }, []);
 
+  const safeFetchJson = async (url: string): Promise<any> => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  };
+
   const refreshAll = useCallback(async () => {
-    try {
-      const [r, j, al, a, apps, l, p, hrs, wl, snov] = await Promise.all([
-        fetch(`${API}/api/reports/daily`).then((x) => x.json()),
-        fetch(`${API}/api/jobs`).then((x) => x.json()),
-        fetch(`${API}/api/apply-links?hr_filter=${applyHrFilter}`).then((x) => x.json()),
-        fetch(`${API}/api/approvals`).then((x) => x.json()),
-        fetch(`${API}/api/applications`).then((x) => x.json()),
-        fetch(`${API}/api/discovery/logs`).then((x) => x.json()),
-        fetch(`${API}/api/profile`).then((x) => x.json()),
-        fetch(`${API}/api/hr/contacts`).then((x) => x.json()),
-        fetch(`${API}/api/watchlist`).then((x) => x.json()),
-        fetch(`${API}/api/snov/usage`).then((x) => x.json()),
-      ]);
-      setReport(r || {});
-      const jobsList: JobRecord[] = Array.isArray(j) ? j : [];
-      setJobs(jobsList);
-      setApplyLinks(Array.isArray(al) ? al : []);
-      setApprovals(Array.isArray(a) ? a : []);
-      setApplications(Array.isArray(apps) ? apps : []);
-      setLogs(Array.isArray(l) ? l : []);
+    const results = await Promise.allSettled([
+      safeFetchJson(`${API}/api/reports/daily`),
+      safeFetchJson(`${API}/api/jobs`),
+      safeFetchJson(`${API}/api/apply-links?hr_filter=${applyHrFilter}`),
+      safeFetchJson(`${API}/api/approvals`),
+      safeFetchJson(`${API}/api/applications`),
+      safeFetchJson(`${API}/api/discovery/logs`),
+      safeFetchJson(`${API}/api/profile`),
+      safeFetchJson(`${API}/api/hr/contacts`),
+      safeFetchJson(`${API}/api/watchlist`),
+      safeFetchJson(`${API}/api/snov/usage`),
+    ]);
+
+    const val = <T,>(idx: number): T | undefined =>
+      results[idx].status === 'fulfilled' ? (results[idx] as PromiseFulfilledResult<T>).value : undefined;
+
+    const r = val<DailyReport>(0);
+    const j = val<JobRecord[]>(1);
+    const al = val<JobRecord[]>(2);
+    const a = val<ApprovalRecord[]>(3);
+    const apps = val<ApplicationRecord[]>(4);
+    const l = val<AutomationLog[]>(5);
+    const p = val<any>(6);
+    const hrs = val<any[]>(7);
+    const wl = val<any[]>(8);
+    const snov = val<any>(9);
+
+    const anySucceeded = results.some((item) => item.status === 'fulfilled');
+    if (anySucceeded) {
+      setUsingCache(false);
+      setBackendWaking(false);
+      setWakeAttempt(0);
+    }
+
+    if (r) setReport(r);
+    if (Array.isArray(j)) {
+      setJobs(j);
+      setSelectedJob((prev) => (prev ? j.find((item) => item.job_id === prev.job_id) || prev : null));
+    }
+    if (Array.isArray(al)) setApplyLinks(al);
+    if (Array.isArray(a)) setApprovals(a);
+    if (Array.isArray(apps)) setApplications(apps);
+    if (Array.isArray(l)) setLogs(l);
+    if (p) {
       setProfile(p);
       syncProfileForm(p);
-      setHrContacts(Array.isArray(hrs) ? hrs : []);
-      setWatchlist(Array.isArray(wl) ? wl : []);
-      setSnovUsage(snov || null);
-
-      setSelectedJob((prev) => {
-        if (!prev) return null;
-        return jobsList.find((item) => item.job_id === prev.job_id) || prev;
-      });
-    } catch {
-      setStatusMsg('Backend offline — start FastAPI on http://127.0.0.1:8000');
     }
+    if (Array.isArray(hrs)) setHrContacts(hrs);
+    if (Array.isArray(wl)) setWatchlist(wl);
+    if (snov) setSnovUsage(snov);
+
+    if (anySucceeded) {
+      try {
+        localStorage.setItem(
+          CACHE_KEY,
+          JSON.stringify({
+            report: r ?? report,
+            jobs: Array.isArray(j) ? j : jobs,
+            applyLinks: Array.isArray(al) ? al : applyLinks,
+            approvals: Array.isArray(a) ? a : approvals,
+            applications: Array.isArray(apps) ? apps : applications,
+            logs: Array.isArray(l) ? l : logs,
+            profile: p ?? profile,
+            hrContacts: Array.isArray(hrs) ? hrs : hrContacts,
+            watchlist: Array.isArray(wl) ? wl : watchlist,
+            snovUsage: snov ?? snovUsage,
+          })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    return anySucceeded;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applyHrFilter]);
 
   useEffect(() => {
-    refreshAll();
+    let cancelled = false;
+    // 1. Hydrate immediately from localStorage cache so page never renders blank
+    try {
+      const cachedRaw = localStorage.getItem(CACHE_KEY);
+      if (cachedRaw) {
+        const cached = JSON.parse(cachedRaw);
+        if (cached.report) setReport(cached.report);
+        if (Array.isArray(cached.jobs)) setJobs(cached.jobs);
+        if (Array.isArray(cached.applyLinks)) setApplyLinks(cached.applyLinks);
+        if (Array.isArray(cached.approvals)) setApprovals(cached.approvals);
+        if (Array.isArray(cached.applications)) setApplications(cached.applications);
+        if (Array.isArray(cached.logs)) setLogs(cached.logs);
+        if (cached.profile) {
+          setProfile(cached.profile);
+          syncProfileForm(cached.profile);
+        }
+        if (Array.isArray(cached.hrContacts)) setHrContacts(cached.hrContacts);
+        if (Array.isArray(cached.watchlist)) setWatchlist(cached.watchlist);
+        if (cached.snovUsage) setSnovUsage(cached.snovUsage);
+        setUsingCache(true);
+      }
+    } catch {
+      // ignore corrupted cache
+    }
+
+    // 2. Wake up Render free tier on-demand (100% free & unlimited client-side retry)
+    const wakeAndLoad = async () => {
+      const maxAttempts = 25;
+      for (let attempt = 1; attempt <= maxAttempts && !cancelled; attempt++) {
+        try {
+          const res = await fetch(`${API}/health`);
+          if (res.ok) {
+            if (!cancelled) {
+              setBackendWaking(false);
+              setWakeAttempt(0);
+              await refreshAll();
+            }
+            return;
+          }
+        } catch {
+          // backend still waking up
+        }
+        if (!cancelled) {
+          setBackendWaking(true);
+          setWakeAttempt(attempt);
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        }
+      }
+      if (!cancelled) {
+        setBackendWaking(false);
+        setStatusMsg('Backend is still waking up — click Refresh Metrics in a moment.');
+      }
+    };
+
+    wakeAndLoad();
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAll]);
 
   useEffect(() => {
@@ -454,6 +640,92 @@ export default function App() {
     setStatusMsg(`LinkedIn intake: ${data.eligibility?.decision ?? data.detail}`);
     setLiUrl('');
     setLiText('');
+    refreshAll();
+  };
+
+  const downloadSampleCsv = () => {
+    const csvContent =
+      'linkedin_url,post_description\n' +
+      '"https://www.linkedin.com/posts/example-1","Hiring .NET Backend Developer (2+ yrs), C#, ASP.NET Core, Azure, SQL Server. Immediate joiner preferred. HR: hr@example.com"\n' +
+      '"https://www.linkedin.com/posts/example-2","Looking for Senior ASP.NET Core & Angular Engineer in Chennai / Hybrid. Send resume to careers@example.com"\n';
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'linkedin_bulk_template.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleBulkFileUpload = async (file: File | null) => {
+    if (!file) return;
+    setStatusMsg(`Parsing ${file.name}...`);
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+      const res = await fetch(`${API}/api/linkedin/parse-upload`, { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(`File parse failed: ${data.detail || 'Invalid file'}`);
+        return;
+      }
+      const rows: BulkRow[] = Array.isArray(data.rows) ? data.rows : [];
+      setLiBulkRows(rows);
+      setLiBulkResults([]);
+      setLiBulkProgress({ done: 0, total: rows.length, accepted: 0, review: 0, rejected: 0, failed: 0 });
+      setStatusMsg(`Loaded ${rows.length} row(s) from ${file.name}. Click "Analyze & Import All" to start.`);
+    } catch {
+      setStatusMsg('Could not parse file. Ensure the backend is awake and try again.');
+    }
+  };
+
+  const runBulkLinkedInIntake = async (rowsToProcess: BulkRow[]) => {
+    if (!rowsToProcess.length) {
+      setStatusMsg('No rows found to process.');
+      return;
+    }
+    setLiBulkRunning(true);
+    setLiBulkResults([]);
+    let accepted = 0;
+    let review = 0;
+    let rejected = 0;
+    let failed = 0;
+    setLiBulkProgress({ done: 0, total: rowsToProcess.length, accepted: 0, review: 0, rejected: 0, failed: 0 });
+
+    const out: BulkResult[] = [];
+    for (let i = 0; i < rowsToProcess.length; i++) {
+      const row = rowsToProcess[i];
+      try {
+        const res = await fetch(`${API}/api/linkedin/intake`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ post_url: row.post_url, post_text: row.post_text }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          failed++;
+          out.push({ url: row.post_url || `Row ${i + 1}`, status: 'FAILED', detail: data.detail || `HTTP ${res.status}` });
+        } else {
+          const decision = String(data.eligibility?.decision || 'REVIEW').toUpperCase();
+          if (decision === 'ACCEPT') accepted++;
+          else if (decision === 'REJECT') rejected++;
+          else review++;
+          out.push({
+            url: row.post_url || `Row ${i + 1}`,
+            status: decision,
+            score: data.scoring?.match_score ?? null,
+            detail: data.storage_action || '',
+          });
+        }
+      } catch (err: any) {
+        failed++;
+        out.push({ url: row.post_url || `Row ${i + 1}`, status: 'FAILED', detail: err?.message || 'Network error' });
+      }
+      setLiBulkResults([...out]);
+      setLiBulkProgress({ done: i + 1, total: rowsToProcess.length, accepted, review, rejected, failed });
+    }
+    setLiBulkRunning(false);
+    setStatusMsg(`Bulk intake done: ${accepted} accepted, ${review} review, ${rejected} rejected, ${failed} failed.`);
     refreshAll();
   };
 
@@ -690,21 +962,114 @@ export default function App() {
     }
   };
 
+  const saveInlineProfileField = async (field: keyof ProfileFormState) => {
+    setSavingProfile(true);
+    try {
+      const splitList = (val: string) =>
+        val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      const nextForm = { ...profileForm, [field]: inlineProfileVal };
+      const payload = {
+        ...(profile || {}),
+        full_name: nextForm.full_name.trim(),
+        email: nextForm.email.trim(),
+        phone: nextForm.phone.trim(),
+        total_experience_years: Number(nextForm.total_experience_years) || 0,
+        notice_period: nextForm.notice_period.trim(),
+        linkedin_url: nextForm.linkedin_url.trim(),
+        portfolio_url: nextForm.portfolio_url.trim(),
+        github_url: nextForm.github_url.trim(),
+        target_roles: splitList(nextForm.target_roles),
+        excluded_roles: splitList(nextForm.excluded_roles),
+        preferred_locations: splitList(nextForm.preferred_locations),
+        salary_min_lpa: Number(nextForm.salary_min_lpa) || 0,
+        salary_max_lpa: Number(nextForm.salary_max_lpa) || 0,
+        skills: splitList(nextForm.skills),
+        summary: nextForm.summary.trim(),
+      };
+      const res = await fetch(`${API}/api/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(`Field update failed: ${data.detail || 'Validation error'}`);
+      } else {
+        setProfile(data);
+        syncProfileForm(data);
+        setEditingProfileField(null);
+        setStatusMsg(`Updated "${field.replace(/_/g, ' ')}" successfully.`);
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
   // Filtered & sorted lists
   const filteredJobs = useMemo(() => {
-    const filtered = jobs.filter((j) => inDateRange(j.created_date, discFrom, discTo));
+    const q = discSearch.trim().toLowerCase();
+    const filtered = jobs.filter((j) => {
+      if (!inDateRange(j.created_date, discFrom, discTo)) return false;
+      if (discEligibility !== 'all' && (j.eligibility_status || '').toUpperCase() !== discEligibility) return false;
+      const sc = Number(j.match_score ?? -1);
+      if (discScoreFilter === 'gt6' && !(sc > 6.0)) return false;
+      if (discScoreFilter === 'gt7' && !(sc > 7.0)) return false;
+      if (discScoreFilter === 'gt8' && !(sc > 8.0)) return false;
+      if (discScoreFilter === 'lt6' && !(sc >= 0 && sc <= 6.0)) return false;
+      if (q) {
+        const hay =
+          discSearchCat === 'company'
+            ? j.company || ''
+            : discSearchCat === 'role'
+            ? j.job_title || ''
+            : j.job_source || '';
+        if (!hay.toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
     return sortByDate(filtered, (j) => j.created_date, 'desc');
-  }, [jobs, discFrom, discTo]);
+  }, [jobs, discFrom, discTo, discEligibility, discScoreFilter, discSearchCat, discSearch]);
 
   const filteredApprovals = useMemo(() => {
-    const filtered = approvals.filter((a) => inDateRange(a.created_at, appFrom, appTo));
+    const q = appSearch.trim().toLowerCase();
+    const jobMap = new Map(jobs.map((j) => [j.job_id, j]));
+    const filtered = approvals.filter((a) => {
+      if (!inDateRange(a.created_at, appFrom, appTo)) return false;
+      if (q) {
+        const linked = jobMap.get(a.job_id);
+        const hay =
+          appSearchCat === 'company'
+            ? a.company || linked?.company || ''
+            : appSearchCat === 'role'
+            ? a.job_title || linked?.job_title || ''
+            : linked?.job_source || '';
+        if (!hay.toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
     return sortByDate(filtered, (a) => a.created_at, appSort);
-  }, [approvals, appFrom, appTo, appSort]);
+  }, [approvals, jobs, appFrom, appTo, appSort, appSearchCat, appSearch]);
 
   const filteredApplications = useMemo(() => {
-    const filtered = applications.filter((a) => inDateRange(a.application_date, trackFrom, trackTo));
+    const q = trackSearch.trim().toLowerCase();
+    const filtered = applications.filter((a) => {
+      if (!inDateRange(a.application_date, trackFrom, trackTo)) return false;
+      if (q) {
+        const hay =
+          trackSearchCat === 'company'
+            ? a.company || ''
+            : trackSearchCat === 'role'
+            ? a.job_title || ''
+            : a.job_source || '';
+        if (!hay.toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
     return sortByDate(filtered, (a) => a.application_date, trackSort);
-  }, [applications, trackFrom, trackTo, trackSort]);
+  }, [applications, trackFrom, trackTo, trackSort, trackSearchCat, trackSearch]);
 
   const filteredLogs = useMemo(() => {
     const filtered = logs.filter((l) => inDateRange(l.start_time, autoFrom, autoTo));
@@ -716,16 +1081,21 @@ export default function App() {
     return approvals.find((a) => a.job_id === selectedJob.job_id);
   }, [approvals, selectedJob]);
 
+  const scoreAbove6Count = useMemo(
+    () => jobs.filter((j) => Number(j.match_score ?? 0) > SCORE_THRESHOLD).length,
+    [jobs]
+  );
+
   const funnelData = useMemo(() => {
     const discovered = report.jobs_discovered ?? 0;
     const eligible = report.jobs_eligible ?? 0;
-    const above7 = report.jobs_above_7 ?? 0;
+    const above6 = Math.max(scoreAbove6Count, report.jobs_above_7 ?? 0);
     const appliedOrSent = (report.emails_approved_and_sent ?? 0) + (report.jobs_applied ?? 0);
     const maxVal = Math.max(discovered, 1);
     return [
       { label: 'Discovered', count: discovered, pct: 100, tab: 'discovery' as Page },
       { label: 'Eligible', count: eligible, pct: Math.round((eligible / maxVal) * 100), tab: 'apply_links' as Page },
-      { label: 'Score > 7.0', count: above7, pct: Math.round((above7 / maxVal) * 100), tab: 'discovery' as Page },
+      { label: 'Score > 6.0', count: above6, pct: Math.round((above6 / maxVal) * 100), tab: 'discovery' as Page },
       { label: 'Applied / Sent', count: appliedOrSent, pct: Math.round((appliedOrSent / maxVal) * 100), tab: 'tracker' as Page },
     ];
   }, [report]);
@@ -739,6 +1109,179 @@ export default function App() {
   const maxSourceCount = useMemo(() => {
     return Math.max(1, ...sourceEntries.map(([, c]) => c));
   }, [sourceEntries]);
+
+  const eligibilityStats = useMemo(() => {
+    const counts = { ACCEPT: 0, REVIEW: 0, REJECT: 0 };
+    jobs.forEach((j) => {
+      const k = (j.eligibility_status || '').toUpperCase();
+      if (k === 'ACCEPT') counts.ACCEPT++;
+      else if (k === 'REVIEW') counts.REVIEW++;
+      else if (k === 'REJECT') counts.REJECT++;
+    });
+    return [
+      { label: 'Accept', value: counts.ACCEPT, color: '#10b981' },
+      { label: 'Review', value: counts.REVIEW, color: '#f59e0b' },
+      { label: 'Reject', value: counts.REJECT, color: '#ef4444' },
+    ];
+  }, [jobs]);
+
+  const sourceDonutStats = useMemo(() => {
+    const palette = ['#0284c7', '#6366f1', '#10b981', '#f59e0b', '#ec4899', '#64748b'];
+    const entries = sourceEntries.slice(0, 6);
+    return entries.map(([label, value], i) => ({
+      label,
+      value,
+      color: palette[i % palette.length],
+    }));
+  }, [sourceEntries]);
+
+  const scoreBuckets = useMemo(() => {
+    const buckets = [
+      { label: '0–4', count: 0, color: '#cbd5e1' },
+      { label: '4–6', count: 0, color: '#94a3b8' },
+      { label: '6–8', count: 0, color: '#0284c7' },
+      { label: '8–10', count: 0, color: '#10b981' },
+    ];
+    jobs.forEach((j) => {
+      if (j.match_score === null || j.match_score === undefined) return;
+      const s = Number(j.match_score);
+      if (Number.isNaN(s)) return;
+      if (s < 4) buckets[0].count++;
+      else if (s <= 6) buckets[1].count++;
+      else if (s <= 8) buckets[2].count++;
+      else buckets[3].count++;
+    });
+    return buckets;
+  }, [jobs]);
+
+  const trendSeries = useMemo(() => {
+    const byDay = new Map<string, { jobs: number; apps: number }>();
+    const add = (iso: string | undefined, key: 'jobs' | 'apps') => {
+      if (!iso) return;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return;
+      const day = d.toISOString().slice(0, 10);
+      const cur = byDay.get(day) || { jobs: 0, apps: 0 };
+      cur[key]++;
+      byDay.set(day, cur);
+    };
+    jobs.forEach((j) => add(j.created_date, 'jobs'));
+    applications.forEach((a) => add(a.application_date, 'apps'));
+    return Array.from(byDay.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .slice(-10)
+      .map(([day, vals]) => ({ day: day.slice(5), ...vals }));
+  }, [jobs, applications]);
+
+  const renderDonutSvg = (items: { label: string; value: number; color: string }[], centerLabel: string) => {
+    const total = items.reduce((s, i) => s + i.value, 0);
+    const radius = 52;
+    const stroke = 18;
+    const circ = 2 * Math.PI * radius;
+    let offset = 0;
+    return (
+      <div className="donut-wrap">
+        <svg viewBox="0 0 140 140" className="donut-svg" aria-label={centerLabel}>
+          <circle cx="70" cy="70" r={radius} fill="none" stroke="#e2e8f0" strokeWidth={stroke} />
+          {total > 0 &&
+            items
+              .filter((i) => i.value > 0)
+              .map((item) => {
+                const dash = (item.value / total) * circ;
+                const el = (
+                  <circle
+                    key={item.label}
+                    cx="70"
+                    cy="70"
+                    r={radius}
+                    fill="none"
+                    stroke={item.color}
+                    strokeWidth={stroke}
+                    strokeDasharray={`${dash} ${circ - dash}`}
+                    strokeDashoffset={-offset}
+                    transform="rotate(-90 70 70)"
+                  />
+                );
+                offset += dash;
+                return el;
+              })}
+          <text x="70" y="66" textAnchor="middle" className="donut-total">{total}</text>
+          <text x="70" y="83" textAnchor="middle" className="donut-sub">{centerLabel}</text>
+        </svg>
+        <div className="donut-legend">
+          {items.map((item) => (
+            <div key={item.label} className="legend-item">
+              <span className="legend-dot" style={{ background: item.color }} />
+              <span className="legend-label">{item.label}</span>
+              <strong className="legend-val">
+                {item.value} ({total > 0 ? Math.round((item.value / total) * 100) : 0}%)
+              </strong>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderTrendLineSvg = () => {
+    if (trendSeries.length === 0) return <p className="label">No time-series data yet.</p>;
+    const w = 420;
+    const h = 155;
+    const padX = 28;
+    const padY = 18;
+    const maxVal = Math.max(...trendSeries.map((d) => Math.max(d.jobs, d.apps)), 1);
+    const stepX = trendSeries.length > 1 ? (w - padX * 2) / (trendSeries.length - 1) : 0;
+    const toPt = (idx: number, val: number) => ({
+      x: padX + (trendSeries.length > 1 ? idx * stepX : (w - padX * 2) / 2),
+      y: h - padY - (val / maxVal) * (h - padY * 2),
+    });
+    const jobPts = trendSeries.map((d, i) => toPt(i, d.jobs));
+    const appPts = trendSeries.map((d, i) => toPt(i, d.apps));
+    const toLine = (pts: { x: number; y: number }[]) => pts.map((p) => `${p.x},${p.y}`).join(' ');
+    const jobArea =
+      jobPts.length > 0
+        ? `M ${jobPts[0].x},${h - padY} ` + jobPts.map((p) => `L ${p.x},${p.y}`).join(' ') + ` L ${jobPts[jobPts.length - 1].x},${h - padY} Z`
+        : '';
+
+    return (
+      <div>
+        <svg viewBox={`0 0 ${w} ${h}`} className="trend-svg" aria-label="Discovery and Application Trend">
+          <defs>
+            <linearGradient id="jpAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#0284c7" stopOpacity="0.28" />
+              <stop offset="100%" stopColor="#0284c7" stopOpacity="0.02" />
+            </linearGradient>
+          </defs>
+          {[0, 0.5, 1].map((t) => {
+            const y = h - padY - t * (h - padY * 2);
+            return <line key={t} x1={padX} y1={y} x2={w - padX} y2={y} stroke="#e2e8f0" strokeDasharray="3 3" />;
+          })}
+          {jobArea && <path d={jobArea} fill="url(#jpAreaGrad)" />}
+          <polyline fill="none" stroke="#0284c7" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={toLine(jobPts)} />
+          <polyline fill="none" stroke="#10b981" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" points={toLine(appPts)} />
+          {jobPts.map((p, i) => (
+            <circle key={`j-${i}`} cx={p.x} cy={p.y} r="3.2" fill="#0284c7">
+              <title>{`${trendSeries[i].day}: ${trendSeries[i].jobs} discovered`}</title>
+            </circle>
+          ))}
+          {appPts.map((p, i) => (
+            <circle key={`a-${i}`} cx={p.x} cy={p.y} r="3" fill="#10b981">
+              <title>{`${trendSeries[i].day}: ${trendSeries[i].apps} applied`}</title>
+            </circle>
+          ))}
+          {trendSeries.map((d, i) => (
+            <text key={`lbl-${i}`} x={jobPts[i].x} y={h - 3} textAnchor="middle" className="trend-axis-label">
+              {d.day}
+            </text>
+          ))}
+        </svg>
+        <div className="trend-legend">
+          <span><span className="legend-dot" style={{ background: '#0284c7' }} /> Discovered</span>
+          <span><span className="legend-dot" style={{ background: '#10b981' }} /> Applied</span>
+        </div>
+      </div>
+    );
+  };
 
   const navItems: [Page, string, number | undefined][] = [
     ['dashboard', 'Dashboard', undefined],
@@ -872,6 +1415,17 @@ export default function App() {
             </div>
           )}
 
+          {(backendWaking || usingCache) && (
+            <div className="status-banner wake-banner" style={{ marginBottom: '0.75rem' }}>
+              <span>
+                {backendWaking
+                  ? `⏳ Waking up backend server (free tier cold start)… attempt ${wakeAttempt}`
+                  : '📦 Showing cached snapshot — syncing live data…'}
+              </span>
+              <button className="btn sm" onClick={refreshAll}>Retry Now</button>
+            </div>
+          )}
+
           {page === 'dashboard' && (
             <>
               <div className="page-header">
@@ -901,10 +1455,10 @@ export default function App() {
 
                 <button className="card kpi-card" onClick={() => navigateTo('discovery')}>
                   <div className="kpi-top">
-                    <span className="label">Score &gt; 7.0</span>
+                    <span className="label">Score &gt; 6.0</span>
                     <span className="kpi-link-hint">Top Matches →</span>
                   </div>
-                  <div className="metric">{report.jobs_above_7 ?? 0}</div>
+                  <div className="metric">{Math.max(scoreAbove6Count, report.jobs_above_7 ?? 0)}</div>
                 </button>
 
                 <button className="card kpi-card" onClick={() => navigateTo('approvals')}>
@@ -944,6 +1498,61 @@ export default function App() {
                     {report.verified_hr_contacts ?? 0} verified · {report.unverified_hr_emails ?? 0} unverified · {report.hr_contacts_not_found ?? 0} not found
                   </div>
                 </button>
+              </div>
+
+              <div className="analytics-grid">
+                <div className="card">
+                  <div className="section-title">
+                    <span>Eligibility Breakdown</span>
+                    <span className="label">Donut Chart</span>
+                  </div>
+                  {renderDonutSvg(eligibilityStats, 'Jobs')}
+                </div>
+
+                <div className="card">
+                  <div className="section-title">
+                    <span>Jobs by Source</span>
+                    <span className="label">Pie / Donut</span>
+                  </div>
+                  {sourceDonutStats.length === 0 ? (
+                    <p className="label">No discovered sources yet.</p>
+                  ) : (
+                    renderDonutSvg(sourceDonutStats, 'Sources')
+                  )}
+                </div>
+
+                <div className="card">
+                  <div className="section-title">
+                    <span>Discovery &amp; Application Trend</span>
+                    <span className="label">Line Graph</span>
+                  </div>
+                  {renderTrendLineSvg()}
+                </div>
+
+                <div className="card">
+                  <div className="section-title">
+                    <span>Score Distribution</span>
+                    <span className="label">Alert Zone &gt; 6.0</span>
+                  </div>
+                  <div className="score-bars">
+                    {scoreBuckets.map((b) => {
+                      const maxB = Math.max(...scoreBuckets.map((x) => x.count), 1);
+                      const pct = Math.round((b.count / maxB) * 100);
+                      return (
+                        <div key={b.label} className="score-bar-col">
+                          <span className="score-bar-count">{b.count}</span>
+                          <div className="score-bar-track">
+                            <div
+                              className="score-bar-fill"
+                              style={{ height: `${Math.max(b.count > 0 ? 8 : 0, pct)}%`, background: b.color }}
+                            />
+                          </div>
+                          <span className="score-bar-label">{b.label}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
               <div className="analytics-grid">
@@ -1049,24 +1658,205 @@ export default function App() {
               </div>
 
               <div className="card" style={{ marginBottom: '1rem' }}>
-                <h4 style={{ marginTop: 0 }}>Automation 1: Paste LinkedIn Hiring Post</h4>
-                <input placeholder="https://www.linkedin.com/posts/..." value={liUrl} onChange={(e) => setLiUrl(e.target.value)} />
-                <textarea rows={4} placeholder="Paste LinkedIn post text..." value={liText} onChange={(e) => setLiText(e.target.value)} />
-                <button className="btn primary" onClick={submitLinkedIn}>Evaluate &amp; Save</button>
+                <div className="section-title" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <span>Automation 1: LinkedIn Hiring Post Intake</span>
+                  <div className="tab-pills">
+                    <button
+                      type="button"
+                      className={`btn sm ${liMode === 'single' ? 'primary' : ''}`}
+                      onClick={() => setLiMode('single')}
+                    >
+                      Single Post
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${liMode === 'upload' ? 'primary' : ''}`}
+                      onClick={() => setLiMode('upload')}
+                    >
+                      Upload Excel / CSV
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${liMode === 'gemini' ? 'primary' : ''}`}
+                      onClick={() => setLiMode('gemini')}
+                    >
+                      Paste from Gemini
+                    </button>
+                  </div>
+                </div>
+
+                {liMode === 'single' && (
+                  <>
+                    <input placeholder="https://www.linkedin.com/posts/..." value={liUrl} onChange={(e) => setLiUrl(e.target.value)} />
+                    <textarea rows={4} placeholder="Paste LinkedIn post text..." value={liText} onChange={(e) => setLiText(e.target.value)} />
+                    <button className="btn primary" onClick={submitLinkedIn}>Evaluate &amp; Save</button>
+                  </>
+                )}
+
+                {liMode === 'upload' && (
+                  <>
+                    <p className="label" style={{ marginTop: 0 }}>
+                      Upload a 2-column <code>.xlsx</code> or <code>.csv</code> file (<strong>Column 1:</strong> LinkedIn URL, <strong>Column 2:</strong> Post Description).
+                    </p>
+                    <div className="actions-row" style={{ flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+                      <input
+                        ref={bulkFileRef}
+                        type="file"
+                        accept=".xlsx,.xlsm,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        style={{ width: 'auto', margin: 0 }}
+                        onChange={(e) => handleBulkFileUpload(e.target.files?.[0] || null)}
+                      />
+                      <button type="button" className="btn sm" onClick={downloadSampleCsv}>Download Sample CSV</button>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={liBulkRunning || liBulkRows.length === 0}
+                        onClick={() => runBulkLinkedInIntake(liBulkRows)}
+                      >
+                        {liBulkRunning ? 'Processing...' : `Analyze & Import All (${liBulkRows.length})`}
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {liMode === 'gemini' && (
+                  <>
+                    <p className="label" style={{ marginTop: 0 }}>
+                      Paste a <strong>JSON array</strong> (<code>[&#123;&quot;url&quot;:&quot;...&quot;,&quot;description&quot;:&quot;...&quot;&#125;]</code>), <strong>CSV</strong>, or copied table straight from <strong>Ask Gemini in Chrome</strong>.
+                    </p>
+                    <textarea
+                      rows={5}
+                      placeholder='[{"url": "https://www.linkedin.com/posts/...", "description": "Hiring .NET Developer..."}]'
+                      value={liBulkText}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setLiBulkText(val);
+                        setLiBulkRows(parseGeminiBulkInput(val));
+                      }}
+                    />
+                    <div className="actions-row">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={liBulkRunning || liBulkRows.length === 0}
+                        onClick={() => runBulkLinkedInIntake(liBulkRows)}
+                      >
+                        {liBulkRunning ? 'Processing...' : `Analyze & Import (${liBulkRows.length} detected)`}
+                      </button>
+                      {liBulkText && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={liBulkRunning}
+                          onClick={() => { setLiBulkText(''); setLiBulkRows([]); setLiBulkResults([]); }}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {(liBulkRunning || liBulkProgress.total > 0) && (
+                  <div className="bulk-progress-wrap">
+                    <div className="funnel-meta" style={{ marginBottom: '0.35rem' }}>
+                      <span>
+                        <strong>{liBulkRunning ? 'Analyzing & saving posts…' : 'Bulk processing complete'}</strong>{' '}
+                        ({liBulkProgress.done} / {liBulkProgress.total})
+                      </span>
+                      <span>
+                        {liBulkProgress.total > 0
+                          ? Math.round((liBulkProgress.done / liBulkProgress.total) * 100)
+                          : 0}%
+                      </span>
+                    </div>
+                    <div className="bar-track" style={{ height: '10px' }}>
+                      <div
+                        className="bar-fill"
+                        style={{
+                          width: `${liBulkProgress.total > 0 ? Math.round((liBulkProgress.done / liBulkProgress.total) * 100) : 0}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="label" style={{ marginTop: '0.4rem' }}>
+                      ✅ Accepted: <strong>{liBulkProgress.accepted}</strong> · ⚠️ Review: <strong>{liBulkProgress.review}</strong> · ⛔ Rejected: <strong>{liBulkProgress.rejected}</strong> · ❌ Failed: <strong>{liBulkProgress.failed}</strong>
+                    </div>
+                    {liBulkResults.length > 0 && (
+                      <div className="bulk-results-log">
+                        {liBulkResults.map((res, idx) => (
+                          <div key={`${res.url}-${idx}`} className="bulk-result-row">
+                            <span className={`badge ${badgeToneClass(res.status)}`}>{res.status}</span>
+                            <span className="bulk-result-url">{res.url}</span>
+                            <span className="label">
+                              {res.score !== null && res.score !== undefined ? `${res.score}/10` : ''} {res.detail || ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="toolbar">
                 <div className="filter-group">
                   <div className="field-inline">
-                    <label>From (Date &amp; Time)</label>
-                    <input type="datetime-local" value={discFrom} onChange={(e) => setDiscFrom(e.target.value)} />
+                    <label>Search In</label>
+                    <select value={discSearchCat} onChange={(e) => setDiscSearchCat(e.target.value as SearchCategory)}>
+                      <option value="company">Company</option>
+                      <option value="role">Role</option>
+                      <option value="source">Source</option>
+                    </select>
                   </div>
                   <div className="field-inline">
-                    <label>To (Date &amp; Time)</label>
-                    <input type="datetime-local" value={discTo} onChange={(e) => setDiscTo(e.target.value)} />
+                    <label>Search</label>
+                    <input
+                      type="text"
+                      placeholder={`Search ${discSearchCat}...`}
+                      value={discSearch}
+                      onChange={(e) => setDiscSearch(e.target.value)}
+                    />
                   </div>
-                  {(discFrom || discTo) && (
-                    <button className="btn sm" onClick={() => { setDiscFrom(''); setDiscTo(''); }}>Clear</button>
+                  <div className="field-inline">
+                    <label>Eligibility</label>
+                    <select value={discEligibility} onChange={(e) => setDiscEligibility(e.target.value)}>
+                      <option value="all">All</option>
+                      <option value="ACCEPT">Accept</option>
+                      <option value="REVIEW">Review</option>
+                      <option value="REJECT">Reject</option>
+                    </select>
+                  </div>
+                  <div className="field-inline">
+                    <label>Score</label>
+                    <select value={discScoreFilter} onChange={(e) => setDiscScoreFilter(e.target.value)}>
+                      <option value="all">All</option>
+                      <option value="gt8">&gt; 8.0</option>
+                      <option value="gt7">&gt; 7.0</option>
+                      <option value="gt6">&gt; 6.0</option>
+                      <option value="lt6">≤ 6.0</option>
+                    </select>
+                  </div>
+                  <div className="field-inline">
+                    <label>From (Date)</label>
+                    <input type="date" value={discFrom} onChange={(e) => setDiscFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date)</label>
+                    <input type="date" value={discTo} onChange={(e) => setDiscTo(e.target.value)} />
+                  </div>
+                  {(discFrom || discTo || discSearch || discEligibility !== 'all' || discScoreFilter !== 'all') && (
+                    <button
+                      className="btn sm"
+                      onClick={() => {
+                        setDiscFrom('');
+                        setDiscTo('');
+                        setDiscSearch('');
+                        setDiscEligibility('all');
+                        setDiscScoreFilter('all');
+                      }}
+                    >
+                      Clear
+                    </button>
                   )}
                 </div>
                 <span className="label">Showing {filteredJobs.length} of {jobs.length} jobs (Latest first)</span>
@@ -1484,12 +2274,29 @@ export default function App() {
               <div className="toolbar">
                 <div className="filter-group">
                   <div className="field-inline">
-                    <label>From (Date &amp; Time)</label>
-                    <input type="datetime-local" value={appFrom} onChange={(e) => setAppFrom(e.target.value)} />
+                    <label>Search In</label>
+                    <select value={appSearchCat} onChange={(e) => setAppSearchCat(e.target.value as SearchCategory)}>
+                      <option value="company">Company</option>
+                      <option value="role">Role</option>
+                      <option value="source">Source</option>
+                    </select>
                   </div>
                   <div className="field-inline">
-                    <label>To (Date &amp; Time)</label>
-                    <input type="datetime-local" value={appTo} onChange={(e) => setAppTo(e.target.value)} />
+                    <label>Search</label>
+                    <input
+                      type="text"
+                      placeholder={`Search ${appSearchCat}...`}
+                      value={appSearch}
+                      onChange={(e) => setAppSearch(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-inline">
+                    <label>From (Date)</label>
+                    <input type="date" value={appFrom} onChange={(e) => setAppFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date)</label>
+                    <input type="date" value={appTo} onChange={(e) => setAppTo(e.target.value)} />
                   </div>
                   <div className="field-inline">
                     <label>Sort Order</label>
@@ -1498,8 +2305,8 @@ export default function App() {
                       <option value="asc">Oldest to Latest</option>
                     </select>
                   </div>
-                  {(appFrom || appTo) && (
-                    <button className="btn sm" onClick={() => { setAppFrom(''); setAppTo(''); }}>Clear</button>
+                  {(appFrom || appTo || appSearch) && (
+                    <button className="btn sm" onClick={() => { setAppFrom(''); setAppTo(''); setAppSearch(''); }}>Clear</button>
                   )}
                 </div>
                 <span className="label">{filteredApprovals.length} approval record(s)</span>
@@ -1579,12 +2386,29 @@ export default function App() {
               <div className="toolbar">
                 <div className="filter-group">
                   <div className="field-inline">
-                    <label>From (Date &amp; Time)</label>
-                    <input type="datetime-local" value={trackFrom} onChange={(e) => setTrackFrom(e.target.value)} />
+                    <label>Search In</label>
+                    <select value={trackSearchCat} onChange={(e) => setTrackSearchCat(e.target.value as SearchCategory)}>
+                      <option value="company">Company</option>
+                      <option value="role">Role</option>
+                      <option value="source">Source</option>
+                    </select>
                   </div>
                   <div className="field-inline">
-                    <label>To (Date &amp; Time)</label>
-                    <input type="datetime-local" value={trackTo} onChange={(e) => setTrackTo(e.target.value)} />
+                    <label>Search</label>
+                    <input
+                      type="text"
+                      placeholder={`Search ${trackSearchCat}...`}
+                      value={trackSearch}
+                      onChange={(e) => setTrackSearch(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-inline">
+                    <label>From (Date)</label>
+                    <input type="date" value={trackFrom} onChange={(e) => setTrackFrom(e.target.value)} />
+                  </div>
+                  <div className="field-inline">
+                    <label>To (Date)</label>
+                    <input type="date" value={trackTo} onChange={(e) => setTrackTo(e.target.value)} />
                   </div>
                   <div className="field-inline">
                     <label>Sort Order</label>
@@ -1593,8 +2417,8 @@ export default function App() {
                       <option value="asc">Oldest to Latest</option>
                     </select>
                   </div>
-                  {(trackFrom || trackTo) && (
-                    <button className="btn sm" onClick={() => { setTrackFrom(''); setTrackTo(''); }}>Clear</button>
+                  {(trackFrom || trackTo || trackSearch) && (
+                    <button className="btn sm" onClick={() => { setTrackFrom(''); setTrackTo(''); setTrackSearch(''); }}>Clear</button>
                   )}
                 </div>
                 <span className="label">{filteredApplications.length} application(s)</span>
@@ -1664,6 +2488,10 @@ export default function App() {
                 {snovUsage && (
                   <p className="label" style={{ marginTop: '0.6rem', marginBottom: 0 }}>
                     <strong>Snov.io Free Quota:</strong> Daily {snovUsage.daily_used}/{snovUsage.daily_cap} · Monthly {snovUsage.monthly_used}/{snovUsage.monthly_limit} ({snovUsage.configured ? 'Connected' : 'Unconfigured'})
+                    <br />
+                    <span style={{ fontSize: '0.78rem', color: '#64748b' }}>
+                      Note: Snov.io is only called when a job has a direct company domain (non-portal URL) and scores ≥ 8.0, or when you run a manual <em>Find HR Contact</em> lookup with a company domain.
+                    </span>
                   </p>
                 )}
               </div>
@@ -1771,22 +2599,95 @@ export default function App() {
 
               {profile && (
                 <div className="card" style={{ marginBottom: '1.1rem' }}>
-                  <p style={{ marginTop: 0 }}>
-                    <strong>Candidate:</strong> {profile.full_name} ({profile.total_experience_years} yrs · {profile.notice_period || 'Immediate Joiner'})
-                  </p>
-                  <p>
-                    <strong>Links:</strong>{' '}
-                    <a href={profile.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a> |{' '}
-                    <a href={profile.portfolio_url} target="_blank" rel="noreferrer">Portfolio</a>
-                    {profile.github_url && (
-                      <>
-                        {' '}| <a href={profile.github_url} target="_blank" rel="noreferrer">GitHub</a>
-                      </>
-                    )}
-                  </p>
-                  <p style={{ marginBottom: 0 }}>
-                    <strong>Target Salary:</strong> ₹{profile.salary_min_lpa}–{profile.salary_max_lpa} LPA
-                  </p>
+                  <div className="section-title" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <span>Current Saved Profile</span>
+                    <div className="actions-row">
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={() => {
+                          syncProfileForm(profile);
+                          setShowFullProfileForm((prev) => !prev);
+                        }}
+                      >
+                        {showFullProfileForm ? 'Hide Full Editor' : 'Edit Full Profile / New'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="profile-kv-list">
+                    {(
+                      [
+                        ['full_name', 'Full Name', profileForm.full_name],
+                        ['email', 'Email', profileForm.email],
+                        ['phone', 'Phone', profileForm.phone],
+                        ['total_experience_years', 'Experience (Years)', profileForm.total_experience_years],
+                        ['notice_period', 'Notice Period', profileForm.notice_period],
+                        ['linkedin_url', 'LinkedIn URL', profileForm.linkedin_url],
+                        ['portfolio_url', 'Portfolio URL', profileForm.portfolio_url],
+                        ['github_url', 'GitHub URL', profileForm.github_url],
+                        ['salary_min_lpa', 'Salary Min (LPA)', profileForm.salary_min_lpa],
+                        ['salary_max_lpa', 'Salary Max (LPA)', profileForm.salary_max_lpa],
+                        ['target_roles', 'Target Roles', profileForm.target_roles],
+                        ['excluded_roles', 'Excluded Roles', profileForm.excluded_roles],
+                        ['preferred_locations', 'Preferred Locations', profileForm.preferred_locations],
+                        ['skills', 'Skills', profileForm.skills],
+                        ['summary', 'Summary', profileForm.summary],
+                      ] as [keyof ProfileFormState, string, string][]
+                    ).map(([key, label, value]) => (
+                      <div key={key} className="profile-kv-row">
+                        <div className="profile-kv-label">{label}</div>
+                        <div className="profile-kv-value">
+                          {editingProfileField === key ? (
+                            <div className="profile-inline-editor">
+                              {key === 'summary' ? (
+                                <textarea
+                                  rows={3}
+                                  value={inlineProfileVal}
+                                  onChange={(e) => setInlineProfileVal(e.target.value)}
+                                />
+                              ) : (
+                                <input
+                                  value={inlineProfileVal}
+                                  onChange={(e) => setInlineProfileVal(e.target.value)}
+                                />
+                              )}
+                              <div className="actions-row">
+                                <button
+                                  type="button"
+                                  className="btn sm primary"
+                                  disabled={savingProfile}
+                                  onClick={() => saveInlineProfileField(key)}
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() => setEditingProfileField(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <span>{value || <em style={{ color: '#94a3b8' }}>Not set</em>}</span>
+                          )}
+                        </div>
+                        {editingProfileField !== key && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => {
+                              setEditingProfileField(key);
+                              setInlineProfileVal(value || '');
+                            }}
+                          >
+                            Edit
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -1809,8 +2710,36 @@ export default function App() {
                 </div>
               </div>
 
+              {(showFullProfileForm || !profile) && (
               <form className="card" onSubmit={saveProfile}>
-                <h4 style={{ marginTop: 0 }}>Edit Profile</h4>
+                <div className="section-title" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <span>Edit Complete Profile</span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() =>
+                      setProfileForm({
+                        full_name: '',
+                        email: '',
+                        phone: '',
+                        total_experience_years: '',
+                        notice_period: '',
+                        linkedin_url: '',
+                        portfolio_url: '',
+                        github_url: '',
+                        target_roles: '',
+                        excluded_roles: '',
+                        preferred_locations: '',
+                        salary_min_lpa: '',
+                        salary_max_lpa: '',
+                        skills: '',
+                        summary: '',
+                      })
+                    }
+                  >
+                    Clear &amp; Start Fresh
+                  </button>
+                </div>
                 <div className="form-grid">
                   <div>
                     <label className="label">Full Name</label>
@@ -1895,6 +2824,7 @@ export default function App() {
                   {savingProfile ? 'Saving...' : 'Save Profile'}
                 </button>
               </form>
+              )}
             </>
           )}
         </main>

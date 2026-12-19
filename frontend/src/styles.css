@@ -735,3 +735,195 @@ select:focus {
     opacity: 1;
   }
 }
+
+/* === Dashboard SVG Charts (Zero-Dependency, Lightweight) === */
+.donut-wrap {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+}
+.donut-svg {
+  width: 140px;
+  height: 140px;
+  flex-shrink: 0;
+}
+.donut-total {
+  font-size: 1.35rem;
+  font-weight: 700;
+  fill: #0f172a;
+}
+.donut-sub {
+  font-size: 0.72rem;
+  fill: #64748b;
+}
+.donut-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  flex: 1;
+  min-width: 140px;
+}
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.84rem;
+}
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.legend-label {
+  flex: 1;
+  color: #334155;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.legend-val {
+  color: #0f172a;
+  font-size: 0.82rem;
+}
+.trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.trend-axis-label {
+  font-size: 9.5px;
+  fill: #64748b;
+}
+.trend-legend {
+  display: flex;
+  gap: 1rem;
+  font-size: 0.8rem;
+  color: #475569;
+  margin-top: 0.35rem;
+}
+.score-bars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-around;
+  gap: 0.75rem;
+  height: 150px;
+  padding-top: 0.5rem;
+}
+.score-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.3rem;
+  flex: 1;
+  height: 100%;
+}
+.score-bar-count {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+.score-bar-track {
+  flex: 1;
+  width: 100%;
+  max-width: 48px;
+  background: #f1f5f9;
+  border-radius: 8px;
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+.score-bar-fill {
+  width: 100%;
+  border-radius: 8px 8px 0 0;
+  transition: height 0.3s ease;
+}
+.score-bar-label {
+  font-size: 0.78rem;
+  color: #475569;
+  font-weight: 600;
+}
+
+/* === Wake-Up Banner === */
+.wake-banner {
+  background: #fef3c7;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+/* === Bulk LinkedIn Intake & Progress Bar === */
+.tab-pills {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.bulk-progress-wrap {
+  margin-top: 1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid #e2e8f0;
+}
+.bulk-results-log {
+  margin-top: 0.65rem;
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.bulk-result-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.82rem;
+  padding: 0.3rem 0.45rem;
+  background: #f8fafc;
+  border-radius: 6px;
+}
+.bulk-result-url {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #334155;
+}
+
+/* === Profile Overview & Inline Editor === */
+.profile-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.profile-kv-row {
+  display: grid;
+  grid-template-columns: 170px 1fr auto;
+  gap: 0.75rem;
+  align-items: start;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 0.88rem;
+}
+.profile-kv-label {
+  font-weight: 600;
+  color: #475569;
+}
+.profile-kv-value {
+  color: #0f172a;
+  word-break: break-word;
+}
+.profile-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.profile-inline-editor input,
+.profile-inline-editor textarea {
+  margin: 0;
+}
+@media (max-width: 680px) {
+  .profile-kv-row {
+    grid-template-columns: 1fr;
+    gap: 0.25rem;
+  }
+}
