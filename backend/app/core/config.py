@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     gmail_token_b64: str = ""
     google_sheets_key_b64: str = ""
 
-    score_threshold: float = 7.0
+    score_threshold: float = 6.0
     approval_expiry_hours: int = 24
     dry_run_emails: bool = True
 

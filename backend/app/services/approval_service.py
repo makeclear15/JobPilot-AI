@@ -1,9 +1,11 @@
 """Human approval workflow, Telegram summary/drill-down sender, and inline callback handler."""
 
+import html as _html
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
@@ -72,6 +74,64 @@ def _sync_sheets_safe(sheets_tracker: Any, method_name: str, record: Optional[Di
             log_error(logger, f"sheets_sync:{method_name}", exc, context_id=str(record.get("job_id") or ""), warn_only=True)
 
 
+def _is_valid_apply_url(url: str) -> bool:
+    """Return True only for real HTTP(S) job portal URLs (never mail.google.com or confirmemail receipts)."""
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return False
+    lower = raw.lower()
+    host = urlparse(lower).netloc.lstrip("www.")
+    if any(blocked in host for blocked in ("mail.google.com", "gmail.com")):
+        return False
+    if "indeedapply/confirmemail" in lower or "/confirmemail/" in lower:
+        return False
+    return True
+
+
+def _score_bar(score: Any) -> str:
+    """Render a compact 10-block visual score meter for Telegram."""
+    try:
+        val = max(0.0, min(10.0, float(score or 0.0)))
+    except (TypeError, ValueError):
+        val = 0.0
+    filled = int(round(val))
+    color = "🟩" if val >= 8.0 else ("🟨" if val >= 6.0 else "⬜")
+    return f"{color * filled}{'⬜' * (10 - filled)} <b>{val:g}/10</b>"
+
+
+def _format_explanation_bullets(explanation: str) -> str:
+    """Convert semicolon-delimited AI explanation into clean escaped bullet lines."""
+    raw = (explanation or "").strip()
+    if not raw:
+        return "• <i>No explanation available.</i>"
+    parts = [p.strip().rstrip(".") for p in raw.split(";") if p.strip()]
+    if not parts:
+        return f"• {_html.escape(raw)}"
+    return "\n".join(f"• {_html.escape(p)}." for p in parts[:8])
+
+
+def _send_telegram_html(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> bool:
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text[:4000],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    resp = httpx.post(
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        json=payload,
+        timeout=10,
+    )
+    return resp.status_code == 200 and resp.json().get("ok", False)
+
+
 def send_matching_jobs_summary(
     jobs: List[Dict[str, Any]],
     bot_token: str = "",
@@ -79,40 +139,51 @@ def send_matching_jobs_summary(
     deliver_live: bool = False,
     run_id: str = "",
     header_note: str = "",
+    threshold: float = 6.0,
 ) -> Dict[str, Any]:
-    """Send interactive Matching Jobs summary for newly discovered >7.0 jobs with numbered buttons."""
-    matching = [j for j in jobs if float(j.get("match_score") or 0.0) > 7.0]
-    title = f"Matching Jobs ({run_id})" if run_id else "Matching Jobs"
-    lines: List[str] = [title]
+    """Send interactive Matching Jobs summary for newly discovered >threshold jobs sorted highest → lowest."""
+    matching = sorted(
+        [j for j in jobs if float(j.get("match_score") or 0.0) > threshold],
+        key=lambda j: float(j.get("match_score") or 0.0),
+        reverse=True,
+    )
+    title_html = (
+        f"🎯 <b>Matching Jobs</b>  •  <code>{_html.escape(run_id)}</code>"
+        if run_id
+        else "🎯 <b>Matching Jobs</b>"
+    )
+    lines: List[str] = [title_html]
     if header_note:
-        lines.append(header_note)
+        lines.append(f"<i>{_html.escape(header_note)}</i>")
 
     inline_keyboard: List[List[Dict[str, str]]] = []
     if not matching:
-        lines.append("No new matching jobs scoring > 7.0 in this cycle.")
+        lines.append(f"\n<i>No new matching jobs scoring &gt; {threshold:g} in this cycle.</i>")
     else:
-        lines.append("")
+        lines.append(f"<i>Top {len(matching)} role(s) ranked highest → lowest (&gt; {threshold:g}/10)</i>")
+        lines.append("────────────────────")
         for idx, job in enumerate(matching, start=1):
             role = str(job.get("job_title") or "Role").strip()
             company = str(job.get("company") or "Company").strip()
-            score = job.get("match_score")
+            score = float(job.get("match_score") or 0.0)
             jid = str(job.get("job_id") or "").strip()
-            lines.append(f"{idx}. {role} - {company} ({score}/10)")
+            badge = "🔥" if score >= 8.0 else "⭐"
+            lines.append(
+                f"{badge} <b>{idx}. {_html.escape(role)}</b>\n"
+                f"    🏢 {_html.escape(company)}  •  <b>{score:g}/10</b>"
+            )
             btn_label = f"{idx}. {role} - {company}"[:60]
             inline_keyboard.append([{"text": btn_label, "callback_data": f"view_match:{idx}:{jid}"}])
 
     text = "\n".join(lines)
     delivered = False
     if deliver_live and bot_token and chat_id:
-        payload: Dict[str, Any] = {"chat_id": chat_id, "text": text[:4000]}
-        if inline_keyboard:
-            payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
-        resp = httpx.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json=payload,
-            timeout=10,
+        delivered = _send_telegram_html(
+            bot_token,
+            chat_id,
+            text,
+            reply_markup={"inline_keyboard": inline_keyboard} if inline_keyboard else None,
         )
-        delivered = resp.status_code == 200 and resp.json().get("ok", False)
 
     return {
         "message_text": text,
@@ -131,61 +202,79 @@ def build_match_detail_card(
     chat_id: str = "",
     deliver_live: bool = False,
 ) -> Dict[str, Any]:
-    """Build (and optionally send) the `-> N.` detail card when a Matching Jobs button is clicked."""
+    """Build (and optionally send) a modern HTML detail card when a Matching Jobs button is clicked."""
     has_hr = _has_valid_hr_contact(hr_contact)
-    title = job_record.get("job_title") or "Unspecified"
+    title = str(job_record.get("job_title") or "Unspecified")
     score = job_record.get("match_score")
-    company = job_record.get("company") or "Unspecified"
-    explanation = job_record.get("ai_explanation") or "No explanation available."
+    company = str(job_record.get("company") or "Unspecified")
+    location = str(job_record.get("job_location") or "Unspecified")
+    explanation = str(job_record.get("ai_explanation") or "No explanation available.")
     source_url = str(job_record.get("source_url") or "").strip()
+    has_apply = _is_valid_apply_url(source_url)
+
+    bullets_html = _format_explanation_bullets(explanation)
+    hr_line = (
+        f"📧 <b>HR Contact:</b> <code>{_html.escape(str(hr_contact.get('hr_email')))}</code> "
+        f"<i>({_html.escape(str(hr_contact.get('verification_status') or 'Verified'))})</i>"
+        if has_hr and hr_contact
+        else "📧 <b>HR Contact:</b> <i>Not found</i>"
+    )
 
     lines = [
-        f"-> {index}.",
-        f"Title: {title}",
-        f"Score ({score}/10)",
-        f"Company: {company}",
-        f"AI Explanation: {explanation}",
+        f"💼 <b>#{index}  {_html.escape(title)}</b>",
+        f"🏢 {_html.escape(company)}  •  📍 {_html.escape(location)}",
+        f"📊 {_score_bar(score)}",
+        "",
+        "<b>AI Explanation</b>",
+        f"<blockquote>{bullets_html}</blockquote>",
+        "",
+        hr_line,
     ]
+    if has_apply:
+        lines.append("🔗 <b>Apply Portal:</b> <i>Ready</i>")
+    else:
+        lines.append("🔗 <b>Apply Portal:</b> <i>No valid portal link</i>")
 
-    if has_hr:
+    if has_hr and has_apply:
+        inline_keyboard: List[List[Dict[str, str]]] = [
+            [{"text": "🌐 Apply", "url": source_url}],
+            [{"text": "🚀 Apply link and send email", "callback_data": f"match_apply_and_email:{job_id}"}],
+            [{"text": "❌ Reject", "callback_data": f"match_reject:{job_id}"}],
+        ]
+    elif has_hr:
         inline_keyboard = [
             [
-                {"text": "Approve", "callback_data": f"match_approve:{job_id}"},
-                {"text": "Reject", "callback_data": f"match_reject:{job_id}"},
+                {"text": "✅ Approve", "callback_data": f"match_approve:{job_id}"},
+                {"text": "❌ Reject", "callback_data": f"match_reject:{job_id}"},
+            ]
+        ]
+    elif has_apply:
+        inline_keyboard = [
+            [
+                {"text": "🌐 Apply Link", "url": source_url},
+                {"text": "❌ Reject", "callback_data": f"match_reject:{job_id}"},
             ]
         ]
     else:
-        lines.append("No HR Contact")
-        apply_btn: Dict[str, str] = (
-            {"text": "Apply Link", "url": source_url}
-            if source_url.startswith(("http://", "https://"))
-            else {"text": "Apply Link", "callback_data": f"apply_link:{job_id}"}
-        )
         inline_keyboard = [
-            [
-                apply_btn,
-                {"text": "Reject", "callback_data": f"match_reject:{job_id}"},
-            ]
+            [{"text": "❌ Reject", "callback_data": f"match_reject:{job_id}"}]
         ]
 
     text = "\n".join(lines)
     delivered = False
     if deliver_live and bot_token and chat_id:
-        resp = httpx.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text[:4000],
-                "reply_markup": {"inline_keyboard": inline_keyboard},
-            },
-            timeout=10,
+        delivered = _send_telegram_html(
+            bot_token,
+            chat_id,
+            text,
+            reply_markup={"inline_keyboard": inline_keyboard},
         )
-        delivered = resp.status_code == 200 and resp.json().get("ok", False)
 
     return {
         "job_id": job_id,
         "index": index,
         "has_hr_contact": has_hr,
+        "has_apply_link": has_apply,
         "message_text": text,
         "inline_keyboard": inline_keyboard,
         "delivered": delivered,
@@ -202,50 +291,53 @@ def build_telegram_approval_card(
     deliver_live: bool = False,
     cover_letter_pdf_path: str = "",
 ) -> TelegramApprovalCard:
-    """Build (and optionally send) the human-approval notification card with inline buttons."""
+    """Build (and optionally send) a modern HTML human-approval notification card with inline buttons."""
+    source_url = str(job_record.get("source_url") or "").strip()
+    has_apply = _is_valid_apply_url(source_url)
     cover_line = (
-        f"Cover Letter PDF: {Path(cover_letter_pdf_path).name}\n"
+        f"📎 <b>Cover Letter:</b> <code>{_html.escape(Path(cover_letter_pdf_path).name)}</code>\n"
         if cover_letter_pdf_path
         else ""
     )
+    url_line = f"🔗 <b>Job URL:</b> {_html.escape(source_url)}\n" if has_apply else ""
     text = (
-        f"JobPilot AI Approval Request ({job_id})\n"
-        f"Company: {job_record.get('company')}\n"
-        f"Position: {job_record.get('job_title')}\n"
-        f"Location: {job_record.get('job_location') or 'Unspecified'}\n"
-        f"Experience: {job_record.get('experience_required') or 'Unspecified'}\n"
-        f"Match Score: {job_record.get('match_score')}/10\n"
-        f"AI Explanation: {job_record.get('ai_explanation')}\n"
-        f"HR Contact: {hr_contact.get('hr_email')} ({hr_contact.get('verification_status')})\n"
-        f"Job URL: {job_record.get('source_url')}\n"
-        f"{cover_line}"
-        f"Subject: {email_draft.get('email_subject')}\n\n"
-        f"Email Preview:\n{email_draft.get('email_body')}"
+        f"📨 <b>Approval Request</b>  •  <code>{_html.escape(job_id)}</code>\n"
+        f"────────────────────\n"
+        f"🏢 <b>Company:</b> {_html.escape(str(job_record.get('company') or 'Unspecified'))}\n"
+        f"💼 <b>Position:</b> {_html.escape(str(job_record.get('job_title') or 'Unspecified'))}\n"
+        f"📍 <b>Location:</b> {_html.escape(str(job_record.get('job_location') or 'Unspecified'))}\n"
+        f"📊 {_score_bar(job_record.get('match_score'))}\n"
+        f"📧 <b>HR:</b> <code>{_html.escape(str(hr_contact.get('hr_email') or ''))}</code> "
+        f"<i>({_html.escape(str(hr_contact.get('verification_status') or ''))})</i>\n"
+        f"{url_line}"
+        f"{cover_line}\n"
+        f"<b>AI Explanation</b>\n"
+        f"<blockquote>{_format_explanation_bullets(str(job_record.get('ai_explanation') or ''))}</blockquote>\n\n"
+        f"<b>Subject:</b> {_html.escape(str(email_draft.get('email_subject') or ''))}\n\n"
+        f"<b>Email Preview</b>\n"
+        f"<blockquote>{_html.escape(str(email_draft.get('email_body') or '')[:1800])}</blockquote>"
     )
     mode = "live_ready" if (bot_token and chat_id) else "mock"
     delivered = False
     if deliver_live and bot_token and chat_id:
-        resp = httpx.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text[:4000],
-                "reply_markup": {
-                    "inline_keyboard": [
-                        [
-                            {"text": "APPROVE AND SEND", "callback_data": f"approve:{job_id}"},
-                            {"text": "REJECT", "callback_data": f"reject:{job_id}"},
-                        ],
-                        [
-                            {"text": "EDIT EMAIL", "callback_data": f"edit:{job_id}"},
-                            {"text": "SAVE FOR LATER", "callback_data": f"later:{job_id}"},
-                        ],
-                    ]
-                },
-            },
-            timeout=10,
+        keyboard: List[List[Dict[str, str]]] = [
+            [
+                {"text": "✅ APPROVE AND SEND", "callback_data": f"approve:{job_id}"},
+                {"text": "❌ REJECT", "callback_data": f"reject:{job_id}"},
+            ],
+            [
+                {"text": "✏️ EDIT EMAIL", "callback_data": f"edit:{job_id}"},
+                {"text": "🔖 SAVE FOR LATER", "callback_data": f"later:{job_id}"},
+            ],
+        ]
+        if has_apply:
+            keyboard.append([{"text": "🌐 Open Apply Link", "url": source_url}])
+        delivered = _send_telegram_html(
+            bot_token,
+            chat_id,
+            text,
+            reply_markup={"inline_keyboard": keyboard},
         )
-        delivered = resp.status_code == 200 and resp.json().get("ok", False)
     return TelegramApprovalCard(
         job_id=job_id,
         message_text=text,
@@ -302,6 +394,120 @@ def handle_telegram_callback_data(
             deliver_live=deliver_live,
         )
         return {"action": "view_match", "status": "detail_sent", **card}
+
+    if action == "match_apply_and_email":
+        job_id = payload
+        job_rec = store.get_job_opportunity(job_id)
+        if not job_rec:
+            return {"action": "match_apply_and_email", "job_id": job_id, "status": "not_found"}
+
+        hr_contact = store.get_hr_contact(job_id)
+        if not _has_valid_hr_contact(hr_contact):
+            return {
+                "action": "match_apply_and_email",
+                "job_id": job_id,
+                "status": "no_hr_contact",
+                "reason": "No HR contact available for email generation.",
+            }
+
+        profile = _coerce_profile(store.load_profile() if hasattr(store, "load_profile") else DEFAULT_PROFILE)
+        job_input = JobOpportunityInput(
+            company=str(job_rec.get("company") or ""),
+            job_title=str(job_rec.get("job_title") or ""),
+            job_description=str(job_rec.get("job_description") or ""),
+            job_location=str(job_rec.get("job_location") or ""),
+            experience_text=str(job_rec.get("experience_required") or ""),
+            job_source=str(job_rec.get("job_source") or ""),
+            source_url=str(job_rec.get("source_url") or ""),
+        )
+        scoring_input = ScoringResult(
+            match_score=float(job_rec.get("match_score") or 0.0),
+            confidence_score=float(job_rec.get("confidence_score") or 0.8),
+            reasons_for_recommendation=[str(job_rec.get("ai_explanation") or "")],
+            matching_skills=[],
+            proceed_to_hr_research=True,
+        )
+        effective_key = os.getenv("GEMINI_API_KEY", "") if gemini_api_key is None else gemini_api_key
+        draft = generate_application_email(
+            job_id=job_id,
+            job=job_input,
+            scoring=scoring_input,
+            recipient_email=str(hr_contact["hr_email"]),  # type: ignore[index]
+            profile=profile,
+            gemini_api_key=effective_key,
+            gemini_model=gemini_model,
+        )
+        effective_resume = resume_pdf_path or str(_DEFAULT_RESUMES_DIR / draft.recommended_resume_version)
+        store.save_email_draft(
+            job_id=job_id,
+            recipient=draft.recipient,
+            subject=draft.subject,
+            body=draft.body,
+            attachment_version=effective_resume,
+            approval_expiry=build_approval_expiry_iso(),
+            cover_letter_text=draft.cover_letter,
+            cover_letter_path=draft.cover_letter_pdf_path,
+        )
+        store.approve_email(job_id)
+
+        attachment_list: Optional[List[str]] = [
+            p for p in [effective_resume, draft.cover_letter_pdf_path] if p
+        ] or None
+        send_res = send_approved_email(
+            store,
+            job_id,
+            dry_run=dry_run,
+            gmail_send_fn=gmail_send_fn,
+            credentials_path=gmail_credentials_path,
+            attachment_paths=attachment_list,
+        )
+        if send_res.get("status") in ("sent", "dry_run_sent"):
+            store.update_apply_status(job_id, "Applied")
+            tracking_rec = {
+                "job_id": job_id,
+                "company": job_rec.get("company", ""),
+                "job_title": job_rec.get("job_title", ""),
+                "application_status": "MAIL_SENT" if not dry_run else "DRY_RUN_SENT",
+                "applied_date": datetime.now(timezone.utc).isoformat(),
+                "hr_contact_email": draft.recipient,
+            }
+            store.upsert_application_tracking(tracking_rec)
+            _sync_sheets_safe(sheets_tracker, "upsert_application_tracking", tracking_rec)
+            _sync_sheets_safe(sheets_tracker, "upsert_job_opportunity", store.get_job_opportunity(job_id))
+        _sync_sheets_safe(sheets_tracker, "upsert_email_approval", store.get_email_approval(job_id))
+
+        source_url = str(job_rec.get("source_url") or "").strip()
+        has_apply = _is_valid_apply_url(source_url)
+        delivered = False
+        if deliver_live and bot_token and chat_id:
+            status_label = "DRY RUN" if dry_run else "SENT"
+            msg = (
+                f"🚀 <b>Email Drafted &amp; Processed ({status_label})</b>\n"
+                f"────────────────────\n"
+                f"💼 <b>{_html.escape(str(job_rec.get('job_title') or ''))}</b>\n"
+                f"🏢 {_html.escape(str(job_rec.get('company') or ''))}\n"
+                f"📧 <b>To:</b> <code>{_html.escape(draft.recipient)}</code>\n"
+                f"📝 <b>Subject:</b> {_html.escape(draft.subject)}\n"
+                + ("\n<i>Click below to open the job portal and submit your application:</i>" if has_apply else "")
+            )
+            markup = (
+                {"inline_keyboard": [[{"text": "🌐 Open Apply Link", "url": source_url}]]}
+                if has_apply
+                else None
+            )
+            delivered = _send_telegram_html(bot_token, chat_id, msg, reply_markup=markup)
+
+        return {
+            "action": "match_apply_and_email",
+            "job_id": job_id,
+            "status": send_res.get("status", "processed"),
+            "detail_sent": True,
+            "has_apply_link": has_apply,
+            "apply_url": source_url if has_apply else "",
+            "delivered": delivered,
+            "recipient": draft.recipient,
+            "subject": draft.subject,
+        }
 
     if action == "match_approve":
         job_id = payload
@@ -532,15 +738,19 @@ def poll_telegram_callbacks_once(
             log_error(logger, "telegram_answer_callback", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
 
         # Rich card actions already post their own interactive cards on success
-        if outcome.get("status") not in ("detail_sent", "approval_card_sent"):
+        if outcome.get("status") not in ("detail_sent", "approval_card_sent") and not outcome.get("detail_sent"):
             try:
+                job_id_lbl = _html.escape(str(outcome.get("job_id") or ""))
+                act_lbl = _html.escape(str(outcome.get("action") or "action"))
+                stat_lbl = _html.escape(str(outcome.get("status") or "done"))
                 request_with_retry(
                     "POST",
                     f"https://api.telegram.org/bot{bot_token}/sendMessage",
                     max_attempts=2,
                     json={
                         "chat_id": chat_id,
-                        "text": f"JobPilot AI [{outcome.get('job_id')}]: {outcome.get('action')} -> {outcome.get('status')}",
+                        "parse_mode": "HTML",
+                        "text": f"ℹ️ <b>JobPilot AI</b>  •  <code>{job_id_lbl}</code>\n{act_lbl} → <b>{stat_lbl}</b>",
                     },
                     timeout=10,
                 )

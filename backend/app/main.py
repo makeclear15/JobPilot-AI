@@ -932,6 +932,65 @@ def intake_linkedin_post(req: LinkedInPostIntakeRequest):
     return result
 
 
+@app.post("/api/linkedin/parse-upload")
+async def parse_linkedin_upload(file: UploadFile = File(...)):
+    """Parse a 2-column .xlsx or .csv file into normalized {post_url, post_text} rows for bulk intake."""
+    import csv
+    import io
+
+    filename = (file.filename or "").lower()
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    raw_rows: List[List[str]] = []
+    if filename.endswith(".csv"):
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
+        reader = csv.reader(io.StringIO(text))
+        for r in reader:
+            raw_rows.append([str(c or "").strip() for c in r])
+    elif filename.endswith((".xlsx", ".xlsm")):
+        try:
+            import openpyxl  # type: ignore
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=501,
+                detail="openpyxl is not installed on the backend. Upload a .csv file or install openpyxl>=3.1.0.",
+            ) from exc
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        ws = wb.active
+        for row in ws.iter_rows(values_only=True):
+            raw_rows.append([str(c or "").strip() for c in row])
+        wb.close()
+    else:
+        raise HTTPException(status_code=400, detail="Only .xlsx, .xlsm, or .csv files are supported.")
+
+    raw_rows = [r for r in raw_rows if any(cell for cell in r)]
+    if not raw_rows:
+        return {"count": 0, "rows": []}
+
+    url_idx, desc_idx, start_row = 0, 1, 0
+    header_lower = [c.lower() for c in raw_rows[0]]
+    url_keys = ("url", "link", "linkedin", "post_url")
+    desc_keys = ("desc", "text", "post_text", "body", "content", "job")
+    found_url = next((i for i, h in enumerate(header_lower) if any(k in h for k in url_keys)), None)
+    found_desc = next((i for i, h in enumerate(header_lower) if i != found_url and any(k in h for k in desc_keys)), None)
+    if found_url is not None or found_desc is not None:
+        url_idx = found_url if found_url is not None else 0
+        desc_idx = found_desc if found_desc is not None else (1 if url_idx == 0 else 0)
+        start_row = 1
+
+    parsed_rows: List[Dict[str, str]] = []
+    for r in raw_rows[start_row:]:
+        post_url = r[url_idx].strip() if url_idx < len(r) else ""
+        post_text = r[desc_idx].strip() if desc_idx < len(r) else ""
+        if not post_url and not post_text:
+            continue
+        parsed_rows.append({"post_url": post_url, "post_text": post_text})
+
+    return {"count": len(parsed_rows), "rows": parsed_rows}
+
+
 _automation_status: Dict[str, Any] = {
     "is_running": False,
     "started_at": None,
@@ -947,7 +1006,12 @@ def _send_telegram_status_ping(message: str) -> None:
             "POST",
             f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
             max_attempts=2,
-            json={"chat_id": settings.telegram_chat_id, "text": message},
+            json={
+                "chat_id": settings.telegram_chat_id,
+                "text": message,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
             timeout=10,
         )
         if resp.status_code != 200:
@@ -968,7 +1032,10 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
     _automation_status["is_running"] = True
     _automation_status["started_at"] = datetime.now(timezone.utc).isoformat()
     _automation_status["workflow_name"] = "automation_2_multi_source_discovery"
-    _send_telegram_status_ping("JobPilot AI Automation Started")
+    _send_telegram_status_ping(
+        f"🚀 <b>JobPilot AI</b> — <i>Automation Started</i>\n"
+        f"<code>{run_id}</code>"
+    )
 
     try:
         before_ids = {j["job_id"] for j in store.list_jobs()}
@@ -986,7 +1053,10 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
         _automation_status["is_running"] = False
         _automation_status["started_at"] = None
         _automation_status["workflow_name"] = None
-        _send_telegram_status_ping("JobPilot AI Automation Stopped")
+        _send_telegram_status_ping(
+            f"🛑 <b>JobPilot AI</b> — <i>Automation Stopped</i>\n"
+            f"<code>{run_id}</code>"
+        )
     warnings: List[str] = []
     if report.inaccessible_sources:
         warnings.append(f"{len(report.inaccessible_sources)} inaccessible sources")
@@ -1022,13 +1092,18 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
     )
 
     daily = get_daily_report()
+    status_icon = "✅" if exec_status == "COMPLETED" else ("⚠️" if exec_status == "COMPLETED_WITH_WARNINGS" else "❌")
+    threshold_lbl = f"{settings.score_threshold:g}"
     report_msg = (
-        f"JobPilot AI – Run & Daily Report ({run_id}) [{exec_status}]\n"
-        f"- Jobs fetched: {report.jobs_fetched} (New: {report.jobs_inserted} | Skipped/Dup: {report.jobs_merged} | Failed: {report.jobs_failed})\n"
-        f"- Rejected this run: {report.jobs_rejected} | Matching (>7.0): {report.jobs_above_threshold}\n"
-        f"- Total discovered: {daily['jobs_discovered']} | Eligible: {daily['jobs_eligible']}\n"
-        f"- Verified HR contacts: {daily['verified_hr_contacts']} | Pending approvals: {daily['pending_approvals']}\n"
-        f"- Emails approved & sent: {daily['emails_approved_and_sent']} | Failed ops: {daily['failed_operations']}"
+        f"{status_icon} <b>JobPilot AI — Run &amp; Daily Report</b>\n"
+        f"Run: <code>{run_id}</code>  •  <i>{exec_status}</i>\n"
+        f"────────────────────\n"
+        f"• <b>Fetched:</b> {report.jobs_fetched}  "
+        f"(<i>New: {report.jobs_inserted} · Dup: {report.jobs_merged} · Failed: {report.jobs_failed}</i>)\n"
+        f"• <b>Rejected:</b> {report.jobs_rejected}  •  <b>Matching (&gt;{threshold_lbl}):</b> {report.jobs_above_threshold}\n"
+        f"• <b>Total Discovered:</b> {daily['jobs_discovered']}  •  <b>Eligible:</b> {daily['jobs_eligible']}\n"
+        f"• <b>Verified HR:</b> {daily['verified_hr_contacts']}  •  <b>Pending Approvals:</b> {daily['pending_approvals']}\n"
+        f"• <b>Emails Sent:</b> {daily['emails_approved_and_sent']}  •  <b>Failed Ops:</b> {daily['failed_operations']}"
     )
     _send_telegram_status_ping(report_msg)
 
@@ -1049,6 +1124,7 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
                 chat_id=settings.telegram_chat_id,
                 deliver_live=bool(settings.telegram_bot_token and settings.telegram_chat_id),
                 run_id=run_id,
+                threshold=settings.score_threshold,
             )
 
     return report

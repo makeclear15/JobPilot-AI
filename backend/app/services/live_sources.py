@@ -152,6 +152,51 @@ class JobicyJobSource(DiscoverySource):
         return SourceFetchResult(source_name=self.name, status="ok", jobs=results)
 
 
+_NON_JOB_EMAIL_PATTERNS = (
+    "your application has been submitted",
+    "application has been submitted",
+    "application was submitted",
+    "application received",
+    "thank you for applying",
+    "thanks for applying",
+    "we received your application",
+    "we have received your application",
+    "if you notice an error in your application",
+    "good luck! if you notice an error",
+    "application confirmation",
+    "interview confirmation",
+    "password reset",
+    "verify your email",
+    "one-time passcode",
+    "security alert",
+)
+
+_IGNORED_URL_FRAGMENTS = (
+    "mail.google.com",
+    "gmail.com",
+    "indeedapply/confirmemail",
+    "/confirmemail/",
+    "unsubscribe",
+)
+
+
+def _is_non_job_email(subject: str, clean_body: str, urls: List[str]) -> bool:
+    """Return True if the email is an application confirmation/receipt rather than a job alert."""
+    combined = f"{subject} {clean_body}".lower()
+    if any(pat in combined for pat in _NON_JOB_EMAIL_PATTERNS):
+        return True
+    if urls and all("confirmemail" in u.lower() for u in urls):
+        return True
+    return False
+
+
+def _is_valid_job_portal_url(url: str) -> bool:
+    lower = (url or "").strip().lower()
+    if not lower.startswith(("http://", "https://")):
+        return False
+    return not any(frag in lower for frag in _IGNORED_URL_FRAGMENTS)
+
+
 def parse_job_alert_email(subject: str, sender: str, body: str, received_at: Optional[datetime] = None) -> List[JobOpportunityInput]:
     """Extract normalized JobOpportunityInput items from a Gmail job alert email."""
     clean_body = _strip_html(body)
@@ -166,7 +211,15 @@ def parse_job_alert_email(subject: str, sender: str, body: str, received_at: Opt
         "hirist.tech",
         "hirist.com",
     )
-    urls = [u for u in _URL_RE.findall(body or "") if any(d in u.lower() for d in portal_domains)]
+    urls = [
+        u
+        for u in _URL_RE.findall(body or "")
+        if any(d in u.lower() for d in portal_domains) and _is_valid_job_portal_url(u)
+    ]
+
+    if _is_non_job_email(subject, clean_body, urls):
+        return []
+
     s_lower = (sender + " " + subject).lower()
     source_name = "Gmail Job Alert"
     for key, label in (
@@ -185,7 +238,11 @@ def parse_job_alert_email(subject: str, sender: str, body: str, received_at: Opt
     if not urls and not any(k in (subject + " " + clean_body).lower() for k in (".net", "c#", "asp.net", "maui")):
         return []
 
-    first_url = urls[0] if urls else "https://mail.google.com"
+    # Never fall back to https://mail.google.com as an Apply URL.
+    first_url = urls[0] if urls else ""
+    if not first_url:
+        return []
+
     title_match = re.search(r"([A-Za-z0-9.#/+\- ]*(?:\.NET|C#|ASP\.NET|MAUI)[A-Za-z0-9.#/+\- ]*)", subject + " " + clean_body, flags=re.IGNORECASE)
     job_title = title_match.group(1).strip()[:80] if title_match else ".NET Developer (Job Alert)"
 
