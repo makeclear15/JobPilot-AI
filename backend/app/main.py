@@ -39,6 +39,12 @@ from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from
 from app.services.sheets_tracker import GoogleSheetsTracker
 from app.services.hunter_client import HunterClient
 from app.services.snov_client import SnovClient
+from app.services.quiz_bot import (
+    get_due_batch_keys,
+    handle_quiz_webhook_update,
+    register_quiz_webhook,
+    run_quiz_batch,
+)
 
 settings = get_settings()
 configure_logging(settings.app_env, settings.log_level)
@@ -170,21 +176,60 @@ async def _telegram_poll_loop() -> None:
         await asyncio.sleep(5)
 
 
+async def _quiz_scheduler_loop() -> None:
+    """Background loop sending scheduled IST quiz batches with catch-up guard."""
+    while True:
+        try:
+            due_keys = await asyncio.to_thread(
+                get_due_batch_keys,
+                store,
+                settings.quiz_batch_times_ist,
+            )
+            for batch_key in due_keys:
+                await asyncio.to_thread(
+                    run_quiz_batch,
+                    store,
+                    get_active_profile(),
+                    bot_token=settings.quiz_bot_token,
+                    chat_id=settings.telegram_chat_id,
+                    batch_size=settings.quiz_batch_size,
+                    source="scheduled",
+                    batch_key=batch_key,
+                    groq_api_key=settings.groq_api_key,
+                    groq_model=settings.groq_model,
+                    gemini_api_key=settings.gemini_api_key,
+                    gemini_model=settings.gemini_model,
+                    deliver_live=True,
+                )
+        except Exception as exc:
+            log_error(logger, "quiz_scheduler_loop", exc, warn_only=True)
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     task = None
+    quiz_task = None
     if (
         settings.telegram_bot_token
         and settings.telegram_chat_id
         and "pytest" not in sys.modules
     ):
         task = asyncio.create_task(_telegram_poll_loop())
+    if (
+        settings.quiz_bot_token
+        and settings.telegram_chat_id
+        and "pytest" not in sys.modules
+    ):
+        quiz_task = asyncio.create_task(_quiz_scheduler_loop())
     logger.info("op=startup | env=%s | storage=%s", settings.app_env, "postgres" if settings.database_url.startswith("postgres") else "sqlite")
     try:
         yield
     finally:
         if task is not None:
             task.cancel()
+        if quiz_task is not None:
+            quiz_task.cancel()
         try:
             store.close()
         except Exception as exc:
@@ -773,6 +818,73 @@ def poll_telegram_updates():
     if outcomes:
         _sync_telegram_outcomes_to_sheets(outcomes)
     return {"processed": len(outcomes), "outcomes": outcomes}
+
+
+class QuizWebhookRegisterRequest(BaseModel):
+    webhook_url: str
+
+
+@app.post("/webhooks/quiz-telegram")
+async def quiz_telegram_webhook(request: Request):
+    """Telegram webhook endpoint for JobPilot Quiz bot (outside /api/* so mobile /quiz wakes Render)."""
+    expected_secret = settings.quiz_webhook_secret.strip()
+    if expected_secret:
+        provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_secret):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret token.")
+    try:
+        update = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+    result = await asyncio.to_thread(
+        handle_quiz_webhook_update,
+        update,
+        store,
+        get_active_profile(),
+        bot_token=settings.quiz_bot_token,
+        allowed_chat_id=settings.telegram_chat_id,
+        batch_size=settings.quiz_batch_size,
+        groq_api_key=settings.groq_api_key,
+        groq_model=settings.groq_model,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
+        deliver_live=bool(settings.quiz_bot_token),
+    )
+    return {"ok": True, **result}
+
+
+@app.post("/api/quiz/send")
+def trigger_quiz_batch():
+    """Manually send one batch of random interview MCQs to Telegram."""
+    if not settings.quiz_bot_token or not settings.telegram_chat_id:
+        raise HTTPException(status_code=400, detail="QUIZ_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured.")
+    return run_quiz_batch(
+        store,
+        get_active_profile(),
+        bot_token=settings.quiz_bot_token,
+        chat_id=settings.telegram_chat_id,
+        batch_size=settings.quiz_batch_size,
+        source="on_demand",
+        batch_key=None,
+        groq_api_key=settings.groq_api_key,
+        groq_model=settings.groq_model,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
+        deliver_live=True,
+    )
+
+
+@app.post("/api/quiz/webhook/register")
+def register_quiz_bot_webhook(req: QuizWebhookRegisterRequest):
+    """One-time helper to register the JobPilot Quiz Telegram webhook URL."""
+    if not settings.quiz_bot_token:
+        raise HTTPException(status_code=400, detail="QUIZ_BOT_TOKEN is not configured.")
+    return register_quiz_webhook(
+        bot_token=settings.quiz_bot_token,
+        webhook_url=req.webhook_url,
+        secret_token=settings.quiz_webhook_secret,
+    )
 
 
 @app.get("/api/reports/daily")

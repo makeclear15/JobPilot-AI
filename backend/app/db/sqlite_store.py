@@ -144,6 +144,19 @@ class SQLiteStore:
                 credits_used INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS quiz_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_key TEXT,
+                topic TEXT NOT NULL,
+                difficulty TEXT NOT NULL,
+                question_hash TEXT NOT NULL,
+                question_text TEXT NOT NULL,
+                source TEXT NOT NULL,
+                sent_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_quiz_history_batch_key ON quiz_history(batch_key);
             """
         )
         # Safe ALTER TABLE migrations for pre-existing databases
@@ -691,6 +704,44 @@ class SQLiteStore:
         if not row:
             return None
         return json.loads(row["profile_json"])
+
+    def has_quiz_batch_sent(self, batch_key: str) -> bool:
+        """Return True if at least one question for this scheduled batch_key was already recorded."""
+        if not batch_key:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM quiz_history WHERE batch_key = ? LIMIT 1",
+            (batch_key,),
+        ).fetchone()
+        return row is not None
+
+    def get_recent_quiz_questions(self, limit: int = 40) -> List[str]:
+        """Return most recent question texts so the quiz generator avoids repeats."""
+        rows = self._conn.execute(
+            "SELECT question_text FROM quiz_history ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [str(r["question_text"]) for r in rows]
+
+    def record_quiz_question(
+        self,
+        batch_key: Optional[str],
+        topic: str,
+        difficulty: str,
+        question_text: str,
+        source: str,
+    ) -> None:
+        """Persist a sent quiz question for deduplication and repeat avoidance."""
+        norm = " ".join((question_text or "").lower().split())
+        q_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        self._conn.execute(
+            """
+            INSERT INTO quiz_history (batch_key, topic, difficulty, question_hash, question_text, source, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (batch_key, topic, difficulty, q_hash, question_text, source, _utc_now_iso()),
+        )
+        self._conn.commit()
 
     def ping(self) -> bool:
         """Lightweight connectivity check for /ready endpoint."""

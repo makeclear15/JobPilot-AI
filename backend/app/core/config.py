@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
+    quiz_bot_token: str = ""
+    quiz_webhook_secret: str = ""
+    quiz_batch_times_ist: str = "10:30,13:30,16:30"
+    quiz_batch_size: int = 3
+
     gmail_credentials_path: str = ""
     resume_pdf_path: str = ""
     google_sheets_credentials_path: str = ""
