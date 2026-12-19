@@ -143,6 +143,31 @@ a:hover {
   gap: 0.4rem;
 }
 
+.logout-btn {
+  margin-top: 0.35rem;
+  width: 100%;
+  justify-content: center;
+  color: var(--danger);
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.logout-btn:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: #fca5a5;
+}
+
+.logout-notice {
+  margin-bottom: 0.85rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid #bbf7d0;
+  background: var(--success-soft);
+  color: #166534;
+  font-size: 0.84rem;
+  line-height: 1.4;
+}
+
 /* Mobile Header & Drawer */
 .mobile-header {
   display: none;

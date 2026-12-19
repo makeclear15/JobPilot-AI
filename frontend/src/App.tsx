@@ -6,6 +6,100 @@ const CACHE_KEY = 'jobpilot_dashboard_cache_v1';
 const SCORE_THRESHOLD = 6.0;
 let _onUnauthorized: (() => void) | null = null;
 
+const EMPTY_PROFILE_FORM: ProfileFormState = {
+  full_name: '',
+  email: '',
+  phone: '',
+  total_experience_years: '',
+  notice_period: '',
+  linkedin_url: '',
+  portfolio_url: '',
+  github_url: '',
+  target_roles: '',
+  excluded_roles: '',
+  preferred_locations: '',
+  salary_min_lpa: '',
+  salary_max_lpa: '',
+  skills: '',
+  summary: '',
+};
+
+const clearAllBrowserSessionData = async (): Promise<void> => {
+  // 1. Clear localStorage and sessionStorage
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(CACHE_KEY);
+    localStorage.clear();
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    sessionStorage.clear();
+  } catch {
+    // ignore storage errors
+  }
+
+  // 2. Clear accessible cookies for current path and root path
+  try {
+    const cookies = document.cookie.split(';');
+    const paths = ['/', window.location.pathname || '/'];
+    for (const rawCookie of cookies) {
+      const eqIdx = rawCookie.indexOf('=');
+      const name = (eqIdx > -1 ? rawCookie.slice(0, eqIdx) : rawCookie).trim();
+      if (!name) continue;
+      for (const p of paths) {
+        document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=${p}`;
+      }
+    }
+  } catch {
+    // ignore cookie errors
+  }
+
+  // 3. Clear Cache API entries
+  try {
+    if ('caches' in window) {
+      const cacheNames = await caches.keys();
+      await Promise.all(cacheNames.map((name) => caches.delete(name)));
+    }
+  } catch {
+    // ignore Cache API errors
+  }
+
+  // 4. Delete IndexedDB databases
+  try {
+    if ('indexedDB' in window && typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases();
+      await Promise.all(
+        dbs.map(
+          (db) =>
+            new Promise<void>((resolve) => {
+              if (!db.name) {
+                resolve();
+                return;
+              }
+              const req = indexedDB.deleteDatabase(db.name);
+              req.onsuccess = () => resolve();
+              req.onerror = () => resolve();
+              req.onblocked = () => resolve();
+            })
+        )
+      );
+    }
+  } catch {
+    // ignore IndexedDB errors
+  }
+
+  // 5. Unregister service workers
+  try {
+    if ('serviceWorker' in navigator) {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(registrations.map((reg) => reg.unregister()));
+    }
+  } catch {
+    // ignore service worker errors
+  }
+};
+
 const _origFetch = window.fetch.bind(window);
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -291,6 +385,8 @@ export default function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const [adminInput, setAdminInput] = useState('');
   const [authError, setAuthError] = useState('');
+  const [logoutMsg, setLogoutMsg] = useState('');
+  const [loggingOut, setLoggingOut] = useState(false);
   const [page, setPage] = useState<Page>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -386,23 +482,7 @@ export default function App() {
   const [editBody, setEditBody] = useState('');
 
   // Profile form & resume upload
-  const [profileForm, setProfileForm] = useState<ProfileFormState>({
-    full_name: '',
-    email: '',
-    phone: '',
-    total_experience_years: '',
-    notice_period: '',
-    linkedin_url: '',
-    portfolio_url: '',
-    github_url: '',
-    target_roles: '',
-    excluded_roles: '',
-    preferred_locations: '',
-    salary_min_lpa: '',
-    salary_max_lpa: '',
-    skills: '',
-    summary: '',
-  });
+  const [profileForm, setProfileForm] = useState<ProfileFormState>(EMPTY_PROFILE_FORM);
   const [resumeFile, setResumeFile] = useState<File | null>(null);
   const [uploadingResume, setUploadingResume] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -594,6 +674,7 @@ export default function App() {
   }, [refreshAll]);
 
   useEffect(() => {
+    if (authRequired) return;
     const checkStatus = async () => {
       try {
         const res = await fetch(`${API}/api/discovery/status`);
@@ -608,11 +689,12 @@ export default function App() {
     checkStatus();
     const timer = window.setInterval(checkStatus, 4000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [authRequired]);
 
   useEffect(() => {
+    if (authRequired) return;
     fetchApplyLinks(applyHrFilter).catch(() => {});
-  }, [applyHrFilter, fetchApplyLinks]);
+  }, [applyHrFilter, fetchApplyLinks, authRequired]);
 
   const navigateTo = (target: Page) => {
     setPage(target);
@@ -1396,6 +1478,56 @@ export default function App() {
     };
   }, []);
 
+  const handleLogout = async () => {
+    setLoggingOut(true);
+    try {
+      await clearAllBrowserSessionData();
+    } finally {
+      setReport({});
+      setJobs([]);
+      setApplyLinks([]);
+      setApprovals([]);
+      setApplications([]);
+      setLogs([]);
+      setProfile(null);
+      setProfileForm(EMPTY_PROFILE_FORM);
+      setSelectedJob(null);
+      setSavedScrollY(0);
+      setHrContacts([]);
+      setWatchlist([]);
+      setSnovUsage(null);
+      setCustomQuizTopics([]);
+      setAutoQuizTopics([]);
+      setUsingCache(false);
+      setBackendWaking(false);
+      setWakeAttempt(0);
+      setStatusMsg('');
+      setAutomationRunning(false);
+      setLiUrl('');
+      setLiText('');
+      setLiBulkText('');
+      setLiBulkRows([]);
+      setLiBulkResults([]);
+      setLiBulkProgress({ done: 0, total: 0, accepted: 0, review: 0, rejected: 0, failed: 0 });
+      setEditingJobId(null);
+      setEditRecipient('');
+      setEditSubject('');
+      setEditBody('');
+      setEditingHrId(null);
+      setEditingProfileField(null);
+      setInlineProfileVal('');
+      setShowFullProfileForm(false);
+      setResumeFile(null);
+      setAdminInput('');
+      setAuthError('');
+      setMobileMenuOpen(false);
+      setPage('dashboard');
+      setLogoutMsg('You have been logged out. All session data and browser cache have been cleared.');
+      setLoggingOut(false);
+      setAuthRequired(true);
+    }
+  };
+
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     const token = adminInput.trim();
@@ -1404,6 +1536,7 @@ export default function App() {
       return;
     }
     setAuthError('');
+    setLogoutMsg('');
     localStorage.setItem(TOKEN_KEY, token);
     const probe = await _origFetch(`${API}/api/profile`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -1426,6 +1559,11 @@ export default function App() {
             <span className="brand-dot" />
             JobPilot AI
           </div>
+          {logoutMsg && (
+            <div className="logout-notice" role="status">
+              {logoutMsg}
+            </div>
+          )}
           <p className="subtitle" style={{ marginBottom: '1rem' }}>Enter your admin password to unlock the dashboard.</p>
           <input
             type="password"
@@ -1497,6 +1635,14 @@ export default function App() {
               <strong>{profile?.full_name || 'Candidate'}</strong>
             </div>
             <div>AI Job Assistant · Live Sync</div>
+            <button
+              type="button"
+              className="btn sm logout-btn"
+              onClick={handleLogout}
+              disabled={loggingOut}
+            >
+              {loggingOut ? 'Clearing session…' : 'Log Out'}
+            </button>
           </div>
         </aside>
 
