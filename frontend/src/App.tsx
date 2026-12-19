@@ -516,6 +516,8 @@ export default function App() {
             hrContacts: Array.isArray(hrs) ? hrs : hrContacts,
             watchlist: Array.isArray(wl) ? wl : watchlist,
             snovUsage: snov ?? snovUsage,
+            customQuizTopics: Array.isArray(cqt) ? cqt : customQuizTopics,
+            autoQuizTopics: Array.isArray(aqt) ? aqt : autoQuizTopics,
           })
         );
       } catch {
@@ -546,6 +548,8 @@ export default function App() {
         if (Array.isArray(cached.hrContacts)) setHrContacts(cached.hrContacts);
         if (Array.isArray(cached.watchlist)) setWatchlist(cached.watchlist);
         if (cached.snovUsage) setSnovUsage(cached.snovUsage);
+        if (Array.isArray(cached.customQuizTopics)) setCustomQuizTopics(cached.customQuizTopics);
+        if (Array.isArray(cached.autoQuizTopics)) setAutoQuizTopics(cached.autoQuizTopics);
         setUsingCache(true);
       }
     } catch {
@@ -570,8 +574,10 @@ export default function App() {
           // backend still waking up
         }
         if (!cancelled) {
-          setBackendWaking(true);
-          setWakeAttempt(attempt);
+          if (attempt >= 2) {
+            setBackendWaking(true);
+            setWakeAttempt(attempt);
+          }
           await new Promise((resolve) => setTimeout(resolve, 3000));
         }
       }
