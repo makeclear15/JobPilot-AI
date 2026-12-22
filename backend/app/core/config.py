@@ -43,7 +43,7 @@ class Settings(BaseSettings):
 
     score_threshold: float = 6.0
     approval_expiry_hours: int = 24
-    dry_run_emails: bool = True
+    dry_run_emails: bool = False
 
     adzuna_app_id: str = ""
     adzuna_app_key: str = ""
