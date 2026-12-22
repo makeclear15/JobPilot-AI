@@ -62,6 +62,7 @@ async function runDiscovery(env) {
   const discoveryRes = await fetch(discoveryUrl, {
     method: "POST",
     headers,
+    signal: AbortSignal.timeout(120_000),
   });
 
   const discoveryBody = await discoveryRes.text();
@@ -83,18 +84,35 @@ async function runDiscovery(env) {
   }
 }
 
+async function keepAlive(env) {
+  if (!env.BACKEND_URL || !env.BACKEND_URL.trim()) {
+    throw new Error("BACKEND_URL secret is not set on this Cloudflare Worker.");
+  }
+  const baseUrl = env.BACKEND_URL.trim().replace(/\/+$/, "");
+  const healthUrl = `${baseUrl}/health`;
+  const res = await fetch(healthUrl, {
+    method: "GET",
+    signal: AbortSignal.timeout(25_000),
+  });
+  console.log(`Keep-alive ping ${healthUrl}: HTTP ${res.status}`);
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     console.log(`Cron triggered: ${controller.cron} at ${new Date(controller.scheduledTime).toISOString()}`);
-    ctx.waitUntil(runDiscovery(env));
+    if (controller.cron === "*/13 * * * *") {
+      ctx.waitUntil(keepAlive(env));
+    } else {
+      ctx.waitUntil(runDiscovery(env));
+    }
   },
 
   async fetch() {
     return Response.json({
       ok: true,
       service: "jobpilot-cron-scheduler",
-      schedules_utc: ["30 4 * * *", "30 11 * * *"],
-      schedules_ist: ["10:00 AM IST", "5:00 PM IST"],
+      schedules_utc: ["*/13 * * * *", "0 5,8,11 * * *"],
+      schedules_ist: ["Keep-alive every 13 min", "10:30 AM IST", "1:30 PM IST", "4:30 PM IST"],
     });
   },
 };
