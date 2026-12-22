@@ -2,6 +2,7 @@
 
 import html as _html
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -29,6 +30,17 @@ APPROVAL_ACTIONS: List[str] = [
 ]
 
 _DEFAULT_RESUMES_DIR = Path(__file__).resolve().parents[2] / "resumes"
+_CB_LOCKS_GUARD = threading.Lock()
+_CB_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_cb_lock(key: str) -> threading.Lock:
+    with _CB_LOCKS_GUARD:
+        lock = _CB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CB_LOCKS[key] = lock
+        return lock
 
 
 class TelegramApprovalCard(BaseModel):
@@ -365,6 +377,40 @@ def handle_telegram_callback_data(
     if ":" not in callback_data:
         return {"status": "ignored", "reason": "Unknown callback format"}
     action, payload = callback_data.split(":", 1)
+    lock_key = payload.split(":")[-1].strip() or payload
+    with _get_cb_lock(lock_key):
+        return _handle_telegram_callback_data_locked(
+            store=store,
+            action=action,
+            payload=payload,
+            dry_run=dry_run,
+            gmail_credentials_path=gmail_credentials_path,
+            gmail_send_fn=gmail_send_fn,
+            bot_token=bot_token,
+            chat_id=chat_id,
+            deliver_live=deliver_live,
+            gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
+            resume_pdf_path=resume_pdf_path,
+            sheets_tracker=sheets_tracker,
+        )
+
+
+def _handle_telegram_callback_data_locked(
+    store: SQLiteStore,
+    action: str,
+    payload: str,
+    dry_run: bool = True,
+    gmail_credentials_path: str = "",
+    gmail_send_fn: Optional[Callable[[str, str, str, Any], str]] = None,
+    bot_token: str = "",
+    chat_id: str = "",
+    deliver_live: bool = False,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-3.5-flash-lite",
+    resume_pdf_path: str = "",
+    sheets_tracker: Optional[Any] = None,
+) -> Dict[str, Any]:
 
     if action == "view_match":
         index = 1
