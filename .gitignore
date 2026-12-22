@@ -14,5 +14,3 @@ gmail-oauth.json
 gmail-token.json
 token*.json
 updateENV
-.wrangler/
-backend/generated_cover_letters/*.pdf

@@ -277,35 +277,18 @@ const parseGeminiBulkInput = (raw: string): BulkRow[] => {
   const trimmed = raw.trim();
   if (!trimmed) return [];
   const cleaned = trimmed.replace(/^```(?:json|csv|tsv)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  const extractRow = (item: any): BulkRow => {
-    const rawUrl = String(
-      item?.post_url || item?.url || item?.link || item?.linkedin_url || item?.linkedinUrl || item?.postUrl || ''
-    ).trim();
-    const rawText = String(
-      item?.post_text ||
-        item?.description ||
-        item?.post_description ||
-        item?.job_description ||
-        item?.text ||
-        item?.content ||
-        item?.body ||
-        item?.post ||
-        item?.desc ||
-        ''
-    ).trim();
-    let postUrl = rawUrl;
-    if (!postUrl && rawText) {
-      const m = rawText.match(/https?:\/\/(?:[a-z0-9-]+\.)?(?:linkedin\.com|lnkd\.in)\/[^\s,;"'<>)]+/i);
-      if (m) postUrl = m[0].replace(/[.,;:]+$/, '');
-    }
-    return { post_url: postUrl, post_text: rawText };
-  };
-  // Try JSON array or single JSON object first
-  if (cleaned.startsWith('[') || cleaned.startsWith('{')) {
+  // Try JSON array first
+  if (cleaned.startsWith('[')) {
     try {
       const parsed = JSON.parse(cleaned);
-      const list = Array.isArray(parsed) ? parsed : [parsed];
-      return list.map(extractRow).filter((r) => r.post_url || r.post_text);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item: any) => ({
+            post_url: String(item.post_url || item.url || item.link || item.linkedin_url || '').trim(),
+            post_text: String(item.post_text || item.description || item.post_description || item.text || '').trim(),
+          }))
+          .filter((r) => r.post_url || r.post_text);
+      }
     } catch {
       // fall through to CSV/TSV
     }
@@ -431,7 +414,6 @@ export default function App() {
 
   const [backendWaking, setBackendWaking] = useState(false);
   const [wakeAttempt, setWakeAttempt] = useState(0);
-  const [backendError, setBackendError] = useState<string>('');
   const [usingCache, setUsingCache] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [auto1Enabled, setAuto1Enabled] = useState(true);
@@ -654,36 +636,24 @@ export default function App() {
       // ignore corrupted cache
     }
 
-    // 2. Wake up backend / check health without misleading infinite cold-start messages
+    // 2. Wake up Render free tier on-demand (100% free & unlimited client-side retry)
     const wakeAndLoad = async () => {
-      const maxAttempts = 12;
-      let lastStatus = 0;
+      const maxAttempts = 25;
       for (let attempt = 1; attempt <= maxAttempts && !cancelled; attempt++) {
         try {
           const res = await fetch(`${API}/health`);
-          lastStatus = res.status;
           if (res.ok) {
             if (!cancelled) {
               setBackendWaking(false);
               setWakeAttempt(0);
-              setBackendError('');
               await refreshAll();
             }
             return;
           }
         } catch {
-          lastStatus = 0;
+          // backend still waking up
         }
         if (!cancelled) {
-          if (lastStatus === 502 || lastStatus === 404 || lastStatus === 503) {
-            if (attempt >= 3) {
-              setBackendWaking(false);
-              setBackendError(
-                `Backend at ${API} returned HTTP ${lastStatus} (service not deployed or unavailable). Check Render deploy / VITE_API_URL.`
-              );
-              return;
-            }
-          }
           if (attempt >= 2) {
             setBackendWaking(true);
             setWakeAttempt(attempt);
@@ -693,8 +663,7 @@ export default function App() {
       }
       if (!cancelled) {
         setBackendWaking(false);
-        setBackendError(`Backend at ${API} did not respond. Check that the server is running or deployed.`);
-        setStatusMsg('Backend is unavailable — click Retry Now once the server is up.');
+        setStatusMsg('Backend is still waking up — click Refresh Metrics in a moment.');
       }
     };
 
@@ -763,35 +732,16 @@ export default function App() {
   };
 
   const submitLinkedIn = async () => {
-    const cleanUrl = liUrl.trim();
-    const cleanText = liText.trim();
-    if (!cleanUrl && cleanText.length < 5) {
-      setStatusMsg('Please enter a LinkedIn post URL or paste at least 5 characters of post description.');
-      return;
-    }
-    try {
-      const res = await fetch(`${API}/api/linkedin/intake`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ post_url: cleanUrl, post_text: cleanText }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatusMsg(`LinkedIn intake failed: ${data.detail || `HTTP ${res.status}`}`);
-        return;
-      }
-      setStatusMsg(`LinkedIn intake: ${data.eligibility?.decision ?? data.detail}`);
-      setLiUrl('');
-      setLiText('');
-      refreshAll();
-    } catch (err: any) {
-      const msg = err?.message || 'Network error';
-      setStatusMsg(
-        msg.toLowerCase().includes('failed to fetch')
-          ? `Backend unreachable at ${API} — ensure the API server is running or awake and try again.`
-          : `LinkedIn intake failed: ${msg}`
-      );
-    }
+    const res = await fetch(`${API}/api/linkedin/intake`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ post_url: liUrl, post_text: liText }),
+    });
+    const data = await res.json();
+    setStatusMsg(`LinkedIn intake: ${data.eligibility?.decision ?? data.detail}`);
+    setLiUrl('');
+    setLiText('');
+    refreshAll();
   };
 
   const downloadSampleCsv = () => {
@@ -843,50 +793,26 @@ export default function App() {
     let failed = 0;
     setLiBulkProgress({ done: 0, total: rowsToProcess.length, accepted: 0, review: 0, rejected: 0, failed: 0 });
 
-    const postRowWithRetry = async (row: BulkRow): Promise<Response> => {
-      const maxAttempts = 3;
-      let lastErr: unknown;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 45000);
-        try {
-          const res = await fetch(`${API}/api/linkedin/intake`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ post_url: row.post_url || '', post_text: row.post_text || '' }),
-            signal: controller.signal,
-          });
-          window.clearTimeout(timeoutId);
-          return res;
-        } catch (err) {
-          window.clearTimeout(timeoutId);
-          lastErr = err;
-          if (attempt < maxAttempts) {
-            await new Promise((r) => setTimeout(r, attempt * 1500));
-          }
-        }
-      }
-      throw lastErr;
-    };
-
     const out: BulkResult[] = [];
     for (let i = 0; i < rowsToProcess.length; i++) {
       const row = rowsToProcess[i];
-      const snippet = (row.post_text || '').replace(/\s+/g, ' ').slice(0, 48);
-      const rowLabel = row.post_url || (snippet ? `Row ${i + 1}: ${snippet}…` : `Row ${i + 1}`);
       try {
-        const res = await postRowWithRetry(row);
-        const data = await res.json().catch(() => ({}));
+        const res = await fetch(`${API}/api/linkedin/intake`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ post_url: row.post_url, post_text: row.post_text }),
+        });
+        const data = await res.json();
         if (!res.ok) {
           failed++;
-          out.push({ url: rowLabel, status: 'FAILED', detail: data.detail || `HTTP ${res.status}` });
+          out.push({ url: row.post_url || `Row ${i + 1}`, status: 'FAILED', detail: data.detail || `HTTP ${res.status}` });
         } else {
           const decision = String(data.eligibility?.decision || 'REVIEW').toUpperCase();
           if (decision === 'ACCEPT') accepted++;
           else if (decision === 'REJECT') rejected++;
           else review++;
           out.push({
-            url: rowLabel,
+            url: row.post_url || `Row ${i + 1}`,
             status: decision,
             score: data.scoring?.match_score ?? null,
             detail: data.storage_action || '',
@@ -894,11 +820,7 @@ export default function App() {
         }
       } catch (err: any) {
         failed++;
-        const rawMsg = err?.name === 'AbortError' ? 'Request timed out' : (err?.message || 'Network error');
-        const friendly = rawMsg.toLowerCase().includes('failed to fetch')
-          ? `Backend unreachable (${API}) — check server/connection`
-          : rawMsg;
-        out.push({ url: rowLabel, status: 'FAILED', detail: friendly });
+        out.push({ url: row.post_url || `Row ${i + 1}`, status: 'FAILED', detail: err?.message || 'Network error' });
       }
       setLiBulkResults([...out]);
       setLiBulkProgress({ done: i + 1, total: rowsToProcess.length, accepted, review, rejected, failed });
@@ -1734,24 +1656,14 @@ export default function App() {
             </div>
           )}
 
-          {(backendWaking || backendError || usingCache) && (
+          {(backendWaking || usingCache) && (
             <div className="status-banner wake-banner" style={{ marginBottom: '0.75rem' }}>
               <span>
-                {backendError
-                  ? `⚠️ ${backendError}`
-                  : backendWaking
+                {backendWaking
                   ? `⏳ Waking up backend server (free tier cold start)… attempt ${wakeAttempt}`
                   : '📦 Showing cached snapshot — syncing live data…'}
               </span>
-              <button
-                className="btn sm"
-                onClick={() => {
-                  setBackendError('');
-                  refreshAll();
-                }}
-              >
-                Retry Now
-              </button>
+              <button className="btn sm" onClick={refreshAll}>Retry Now</button>
             </div>
           )}
 
@@ -2016,7 +1928,7 @@ export default function App() {
 
                 {liMode === 'single' && (
                   <>
-                    <input placeholder="https://www.linkedin.com/posts/... (optional)" value={liUrl} onChange={(e) => setLiUrl(e.target.value)} />
+                    <input placeholder="https://www.linkedin.com/posts/..." value={liUrl} onChange={(e) => setLiUrl(e.target.value)} />
                     <textarea rows={4} placeholder="Paste LinkedIn post text..." value={liText} onChange={(e) => setLiText(e.target.value)} />
                     <button className="btn primary" onClick={submitLinkedIn}>Evaluate &amp; Save</button>
                   </>
@@ -2051,7 +1963,7 @@ export default function App() {
                 {liMode === 'gemini' && (
                   <>
                     <p className="label" style={{ marginTop: 0 }}>
-                      Paste a <strong>JSON array</strong> (<code>[&#123;&quot;description&quot;:&quot;...&quot;&#125;]</code> or with <code>&quot;url&quot;</code>), <strong>CSV</strong>, or copied table straight from <strong>Ask Gemini in Chrome</strong>.
+                      Paste a <strong>JSON array</strong> (<code>[&#123;&quot;url&quot;:&quot;...&quot;,&quot;description&quot;:&quot;...&quot;&#125;]</code>), <strong>CSV</strong>, or copied table straight from <strong>Ask Gemini in Chrome</strong>.
                     </p>
                     <textarea
                       rows={5}
@@ -2284,11 +2196,7 @@ export default function App() {
                     <p><strong>AI Explanation:</strong> {selectedJob.ai_explanation || '-'}</p>
                     <p>
                       <strong>Source:</strong>{' '}
-                      {selectedJob.source_url ? (
-                        <a href={selectedJob.source_url} target="_blank" rel="noreferrer">{selectedJob.source_url}</a>
-                      ) : (
-                        <span className="label">Manual / Description only (no URL)</span>
-                      )}
+                      <a href={selectedJob.source_url} target="_blank" rel="noreferrer">{selectedJob.source_url}</a>
                     </p>
                     <pre className="pre-box">{selectedJob.job_description}</pre>
                   </div>
