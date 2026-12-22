@@ -652,12 +652,15 @@ export default function App() {
       // ignore corrupted cache
     }
 
-    // 2. Wake backend immediately on load and show simple overall spinner until active
+    // 2. Wake backend immediately on load with bounded 6s per-attempt timeout
     const wakeAndLoad = async () => {
-      const maxAttempts = 40;
+      const maxAttempts = 15;
       for (let attempt = 1; attempt <= maxAttempts && !cancelled; attempt++) {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 6000);
         try {
-          const res = await fetch(`${API}/health`);
+          const res = await fetch(`${API}/health`, { signal: controller.signal });
+          window.clearTimeout(timeoutId);
           if (res.ok) {
             if (!cancelled) {
               await refreshAll();
@@ -666,10 +669,11 @@ export default function App() {
             return;
           }
         } catch {
+          window.clearTimeout(timeoutId);
           // backend still starting up
         }
         if (!cancelled) {
-          await new Promise((resolve) => setTimeout(resolve, 3000));
+          await new Promise((resolve) => setTimeout(resolve, 2500));
         }
       }
       if (!cancelled) {
@@ -1739,15 +1743,6 @@ export default function App() {
         </aside>
 
         <main className="main">
-          {statusMsg && (
-            <div className="card status-banner">
-              <span>{statusMsg}</span>
-              <button className="btn sm" onClick={() => setStatusMsg('')}>
-                Dismiss
-              </button>
-            </div>
-          )}
-
           {appLoading && (
             <div className="app-loader-overlay" role="status" aria-live="polite">
               <div className="app-spinner" />
@@ -1755,9 +1750,17 @@ export default function App() {
             </div>
           )}
 
-          {usingCache && !appLoading && (
-            <div className="status-banner wake-banner" style={{ marginBottom: '0.75rem' }}>
-              <span>📦 Showing cached snapshot — syncing live data…</span>
+          {statusMsg && page !== 'dashboard' && (
+            <div className="status-popover status-popover-inline" role="status">
+              <span className="status-popover-text">{statusMsg}</span>
+              <button
+                type="button"
+                className="status-popover-close"
+                aria-label="Close message"
+                onClick={() => setStatusMsg('')}
+              >
+                ×
+              </button>
             </div>
           )}
 
@@ -1768,7 +1771,22 @@ export default function App() {
                   <h2>Analytics Dashboard</h2>
                   <p className="subtitle">Click any KPI, funnel stage, source, or activity item to jump straight to its workflow.</p>
                 </div>
-                <button className="btn" onClick={refreshAll}>Refresh Metrics</button>
+                <div className="header-actions-col">
+                  {statusMsg && (
+                    <div className="status-popover" role="status">
+                      <span className="status-popover-text">{statusMsg}</span>
+                      <button
+                        type="button"
+                        className="status-popover-close"
+                        aria-label="Close message"
+                        onClick={() => setStatusMsg('')}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
+                  <button className="btn" onClick={refreshAll}>Refresh Metrics</button>
+                </div>
               </div>
 
               <div className="grid">
