@@ -1,10 +1,11 @@
 /**
  * Cloudflare Worker Cron Trigger for JobPilot AI.
  *
- * Replaces GitHub Actions scheduled auto-discovery with exact, cloud-native
- * cron triggers running at:
- *   - 10:00 AM IST (04:30 UTC)
- *   -  5:00 PM IST (11:30 UTC)
+ * Replaces GitHub Actions scheduled auto-discovery with a single cloud-native
+ * cron trigger ("0 5,8,11 * * *") running daily at:
+ *   - 10:30 AM IST (05:00 UTC) - Main job-posting window
+ *   -  1:30 PM IST (08:00 UTC) - Afternoon check
+ *   -  4:30 PM IST (11:00 UTC) - Late afternoon check
  *
  * Required secret:
  *   BACKEND_URL     - Base URL of the JobPilot AI backend (e.g. https://jobpilot-ai-backend.onrender.com)
@@ -31,12 +32,19 @@ async function wakeUpBackend(baseUrl) {
   const healthUrl = `${baseUrl}/health`;
   for (let attempt = 1; attempt <= MAX_WAKE_ATTEMPTS; attempt++) {
     try {
-      const res = await fetch(healthUrl, { method: "GET" });
+      const res = await fetch(healthUrl, {
+        method: "GET",
+        signal: AbortSignal.timeout(25_000),
+      });
       if (res.ok) {
         console.log(`Backend is awake on attempt ${attempt} (HTTP ${res.status}).`);
-        return;
+        return true;
       }
-      console.log(`Wake attempt ${attempt}/${MAX_WAKE_ATTEMPTS}: HTTP ${res.status}`);
+      const deployRouting = res.headers.get("x-render-routing") || "";
+      console.log(`Wake attempt ${attempt}/${MAX_WAKE_ATTEMPTS}: HTTP ${res.status} ${deployRouting}`.trim());
+      if (deployRouting === "no-deploy") {
+        console.error("Render returned x-render-routing: no-deploy — backend has no active deployment.");
+      }
     } catch (err) {
       console.log(`Wake attempt ${attempt}/${MAX_WAKE_ATTEMPTS} error: ${err.message}`);
     }
@@ -45,6 +53,7 @@ async function wakeUpBackend(baseUrl) {
     }
   }
   console.warn("Backend did not confirm HTTP 200 during wake-up; proceeding to trigger discovery.");
+  return false;
 }
 
 async function runDiscovery(env) {
@@ -62,6 +71,7 @@ async function runDiscovery(env) {
   const discoveryRes = await fetch(discoveryUrl, {
     method: "POST",
     headers,
+    signal: AbortSignal.timeout(120_000),
   });
 
   const discoveryBody = await discoveryRes.text();
@@ -93,8 +103,8 @@ export default {
     return Response.json({
       ok: true,
       service: "jobpilot-cron-scheduler",
-      schedules_utc: ["30 4 * * *", "30 11 * * *"],
-      schedules_ist: ["10:00 AM IST", "5:00 PM IST"],
+      schedules_utc: ["0 5,8,11 * * *"],
+      schedules_ist: ["10:30 AM IST", "1:30 PM IST", "4:30 PM IST"],
     });
   },
 };

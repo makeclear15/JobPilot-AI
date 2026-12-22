@@ -1134,14 +1134,14 @@ async def parse_linkedin_upload(file: UploadFile = File(...)):
     found_url = next((i for i, h in enumerate(header_lower) if any(k in h for k in url_keys)), None)
     found_desc = next((i for i, h in enumerate(header_lower) if i != found_url and any(k in h for k in desc_keys)), None)
     if found_url is not None or found_desc is not None:
-        url_idx = found_url if found_url is not None else 0
+        url_idx = found_url if found_url is not None else -1
         desc_idx = found_desc if found_desc is not None else (1 if url_idx == 0 else 0)
         start_row = 1
 
     parsed_rows: List[Dict[str, str]] = []
     for r in raw_rows[start_row:]:
-        post_url = r[url_idx].strip() if url_idx < len(r) else ""
-        post_text = r[desc_idx].strip() if desc_idx < len(r) else ""
+        post_url = r[url_idx].strip() if 0 <= url_idx < len(r) else ""
+        post_text = r[desc_idx].strip() if 0 <= desc_idx < len(r) else ""
         if not post_url and not post_text:
             continue
         parsed_rows.append({"post_url": post_url, "post_text": post_text})
