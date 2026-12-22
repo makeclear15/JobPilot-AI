@@ -24,7 +24,7 @@ class JobOpportunityInput(BaseModel):
     salary_min_lpa: Optional[float] = None
     salary_max_lpa: Optional[float] = None
     job_source: str = "Manual"
-    source_url: str
+    source_url: str = ""
     posted_at: Optional[datetime] = None
     is_closed: bool = False
     explicit_two_year_flexibility: bool = False
