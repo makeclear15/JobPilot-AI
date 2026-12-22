@@ -3,11 +3,10 @@ main = "src/index.js"
 compatibility_date = "2025-01-01"
 
 [triggers]
-# Cloudflare Cron Triggers always run in UTC (single combined cron slot):
-#   10:30 AM IST (UTC+05:30) = 05:00 UTC (Main job-posting window)
-#    1:30 PM IST (UTC+05:30) = 08:00 UTC (Afternoon check)
-#    4:30 PM IST (UTC+05:30) = 11:00 UTC (Late afternoon check)
-crons = ["0 5,8,11 * * *"]
+# Cloudflare Cron Triggers always run in UTC:
+#   10:00 AM IST (UTC+05:30) = 04:30 UTC
+#    5:00 PM IST (UTC+05:30) = 11:30 UTC
+crons = ["30 4 * * *", "30 11 * * *"]
 
 [vars]
 BACKEND_URL = "https://jobpilot-ai-backend-e2l6.onrender.com"

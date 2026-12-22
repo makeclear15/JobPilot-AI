@@ -34,7 +34,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "C#",
         "difficulty": "medium",
-        "question": "In C#, which keyword yields an async method without blocking?",
+        "question": "In C#, which keyword allows an async method to yield control without blocking the calling thread?",
         "options": ["await", "lock", "yield", "volatile"],
         "correct_option_id": 0,
         "explanation": "await suspends method execution asynchronously and frees the thread until the awaited Task completes.",
@@ -42,7 +42,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "Angular",
         "difficulty": "medium",
-        "question": "Which RxJS operator cancels the prior inner observable on new values?",
+        "question": "Which RxJS operator cancels the previous inner observable when a new value arrives?",
         "options": ["switchMap", "mergeMap", "concatMap", "tap"],
         "correct_option_id": 0,
         "explanation": "switchMap unsubscribes from any prior inner observable on each new emission, ideal for typeahead search.",
@@ -50,7 +50,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "SQL Server",
         "difficulty": "medium",
-        "question": "How many clustered indexes can a SQL Server table have?",
+        "question": "How many clustered indexes can a single SQL Server table have?",
         "options": ["Only 1", "Up to 5", "Up to 999", "Unlimited"],
         "correct_option_id": 0,
         "explanation": "A table can have only one clustered index because it defines the physical sort order of the data rows.",
@@ -58,7 +58,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "Entity Framework",
         "difficulty": "easy",
-        "question": "Which EF Core method skips change tracking for faster reads?",
+        "question": "Which EF Core method improves read-only query performance by skipping change tracking?",
         "options": ["AsNoTracking()", "Include()", "Find()", "Attach()"],
         "correct_option_id": 0,
         "explanation": "AsNoTracking() tells EF Core not to snapshot entities in the ChangeTracker, reducing memory and CPU overhead.",
@@ -66,7 +66,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "REST APIs",
         "difficulty": "easy",
-        "question": "Which HTTP status code fits a POST that creates a resource?",
+        "question": "Which HTTP status code is most appropriate when a POST request creates a new resource?",
         "options": ["201 Created", "200 OK", "204 No Content", "304 Not Modified"],
         "correct_option_id": 0,
         "explanation": "201 Created indicates success and that a new resource has been created, typically with a Location header.",
@@ -74,7 +74,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "Angular",
         "difficulty": "hard",
-        "question": "With ChangeDetectionStrategy.OnPush, when does Angular re-check?",
+        "question": "With ChangeDetectionStrategy.OnPush, when does Angular re-check a component automatically?",
         "options": [
             "New @Input reference or async pipe emit",
             "Every setTimeout tick globally",
@@ -87,7 +87,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": ".NET",
         "difficulty": "hard",
-        "question": "Why reuse HttpClient or use IHttpClientFactory over 'using new'?",
+        "question": "Why should HttpClient be reused or created via IHttpClientFactory instead of `using new HttpClient()`?",
         "options": [
             "Avoids socket exhaustion & handles DNS refresh",
             "HttpClient is not supported in .NET 8+",
@@ -100,7 +100,7 @@ _FALLBACK_BANK: List[Dict[str, Any]] = [
     {
         "topic": "Git",
         "difficulty": "easy",
-        "question": "Which Git command safely undoes a commit without rewriting history?",
+        "question": "Which command creates a new commit that safely undoes an earlier commit without rewriting history?",
         "options": ["git revert", "git reset --hard", "git rebase -i", "git push --force"],
         "correct_option_id": 0,
         "explanation": "git revert appends a new inverse commit, keeping shared branch history intact.",
@@ -220,12 +220,10 @@ def _build_quiz_prompt(
         "Strict rules:\n"
         "1. Return ONLY valid JSON with key \"questions\" containing an array of objects.\n"
         "2. Each object must have: topic (string), difficulty (easy|medium|hard), "
-        "question (string, SHORT 1-line question: ideally <= 80 chars, STRICT MAX 100 chars so it fits cleanly on one line), "
-        "options (array of EXACTLY 4 distinct strings, each MAX 90 chars), "
+        "question (string, MAX 260 chars), options (array of EXACTLY 4 distinct strings, each MAX 90 chars), "
         "correct_option_id (integer 0, 1, 2, or 3), explanation (string, MAX 180 chars).\n"
         "3. Exactly 1 option is correct and 3 are realistic wrong distractors.\n"
         "4. Focus on practical interview knowledge (no trivia or trick wording).\n"
-        "5. Keep every question super concise and easy to scan on mobile (no multi-sentence preambles).\n"
     )
 
 

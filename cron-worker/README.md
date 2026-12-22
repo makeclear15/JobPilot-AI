@@ -4,13 +4,10 @@ Replaces `.github/workflows/auto-discovery.yml` with a **Cloudflare Workers Cron
 
 ## Schedule
 
-Uses a single combined cron expression: **`0 5,8,11 * * *`** (1 of 5 free-tier cron slots).
-
-| Local Time (IST) | UTC Time | Purpose | Action |
-|---|---|---|---|
-| **10:30 AM IST** | `05:00 UTC` | Main job-posting window | Wake backend → run discovery → poll Telegram |
-| **1:30 PM IST** | `08:00 UTC` | Afternoon check | Wake backend → run discovery → poll Telegram |
-| **4:30 PM IST** | `11:00 UTC` | Late afternoon check | Wake backend → run discovery → poll Telegram |
+| Local Time (IST) | UTC Cron Expression | Action |
+|---|---|---|
+| **10:00 AM IST** | `30 4 * * *` | Wake backend → run discovery → poll Telegram |
+| **5:00 PM IST** | `30 11 * * *` | Wake backend → run discovery → poll Telegram |
 
 ## Deploy
 
