@@ -17,6 +17,7 @@ class CandidateProfile(BaseModel):
     phone: str = "7806816137"
     linkedin_url: str = "https://www.linkedin.com/in/dineshpalani-dev/"
     portfolio_url: str = "https://dineshpalaniportfolio.lovable.app/"
+    github_url: str = "https://github.com/makeclear15"
     total_experience_years: float = 2.0
     previous_employer: str = "AVASOFT"
     designation: str = "Software Engineer"

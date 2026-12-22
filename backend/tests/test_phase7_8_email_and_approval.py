@@ -124,3 +124,89 @@ def test_configured_resume_pdf_attached_to_approval_draft(tmp_path, monkeypatch)
     client.post(f"/api/approvals/{jid}/draft")
     saved = store.get_email_approval(jid)
     assert saved["attachment_version"] == str(pdf)
+
+
+def test_job_reference_omitted_when_source_url_missing():
+    from app.models.job import JobOpportunityInput
+    from app.models.profile import DEFAULT_PROFILE
+    from app.services.email_generator import _build_signature_block
+
+    job_no_url = JobOpportunityInput(
+        company="Acme",
+        job_title=".NET Developer",
+        job_description="C# ASP.NET Core",
+        job_location="Bengaluru",
+        source_url="",
+    )
+    sig_no_url = _build_signature_block(job_no_url, DEFAULT_PROFILE)
+    assert "GitHub: https://github.com/makeclear15" in sig_no_url
+    assert "Job Reference:" not in sig_no_url
+
+    job_with_url = JobOpportunityInput(
+        company="Acme",
+        job_title=".NET Developer",
+        job_description="C# ASP.NET Core",
+        job_location="Bengaluru",
+        source_url="https://example.com/jobs/123",
+    )
+    sig_with_url = _build_signature_block(job_with_url, DEFAULT_PROFILE)
+    assert "Job Reference: https://example.com/jobs/123" in sig_with_url
+
+
+def test_edit_then_approve_and_send_uses_updated_content(tmp_path, monkeypatch):
+    store = SQLiteStore(str(tmp_path / "edit_send.db"))
+    monkeypatch.setattr("app.main.store", store)
+    monkeypatch.setattr("app.main.sheets_tracker", GoogleSheetsTracker())
+    monkeypatch.setattr("app.main.settings.telegram_bot_token", "")
+    monkeypatch.setattr("app.main.settings.dry_run_emails", False)
+    monkeypatch.setattr("app.main.settings.gmail_credentials_path", "gmail-oauth.json")
+
+    sent_payloads = []
+
+    def fake_send_gmail_message(credentials_path, recipient, subject, body, **kwargs):
+        sent_payloads.append({"recipient": recipient, "subject": subject, "body": body})
+        return "msg-updated-123"
+
+    monkeypatch.setattr("app.services.gmail_service.send_gmail_message", fake_send_gmail_message)
+    client = TestClient(app)
+
+    intake = client.post(
+        "/api/jobs/intake",
+        json={
+            "company": "Acme",
+            "job_title": ".NET Developer",
+            "job_description": "C# ASP.NET Core SQL Server 2 years. Email hr@acme.com",
+            "job_location": "Bengaluru",
+            "min_experience_years": 2,
+            "max_experience_years": 2,
+            "job_source": "LinkedIn",
+            "source_url": "",
+        },
+    ).json()
+    jid = intake["job_id"]
+    client.post(f"/api/approvals/{jid}/draft")
+    assert client.post(f"/api/approvals/{jid}/approve").json()["status"] == "APPROVED"
+
+    edit_res = client.put(
+        f"/api/approvals/{jid}/edit",
+        json={
+            "recipient": "recruiter@acme.com",
+            "subject": "Updated Subject Line",
+            "body": "Updated Email Body Content",
+        },
+    )
+    assert edit_res.status_code == 200
+    assert edit_res.json()["status"] == "PENDING"
+
+    assert client.post(f"/api/approvals/{jid}/approve").json()["status"] == "APPROVED"
+    send_res = client.post(f"/api/approvals/{jid}/send").json()
+    assert send_res["status"] == "sent"
+    assert send_res["gmail_message_id"] == "msg-updated-123"
+    assert sent_payloads == [
+        {
+            "recipient": "recruiter@acme.com",
+            "subject": "Updated Subject Line",
+            "body": "Updated Email Body Content",
+        }
+    ]
+    store.close()

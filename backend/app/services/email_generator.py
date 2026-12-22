@@ -159,6 +159,7 @@ def _build_verified_profile_facts(profile: CandidateProfile, scoring: ScoringRes
         "email": profile.email,
         "linkedin_url": profile.linkedin_url,
         "portfolio_url": profile.portfolio_url,
+        "github_url": getattr(profile, "github_url", ""),
         "has_valid_passport": profile.has_valid_passport,
         "has_work_visa": profile.has_work_visa,
         "skills": list(dict.fromkeys([*(getattr(profile, "skills", []) or []), *scoring.matching_skills])),
@@ -167,18 +168,28 @@ def _build_verified_profile_facts(profile: CandidateProfile, scoring: ScoringRes
     }
 
 
+def _has_job_reference_url(source_url: Optional[str]) -> bool:
+    cleaned = (source_url or "").strip()
+    return bool(cleaned) and cleaned.lower() not in ("n/a", "none", "null")
+
+
 def _build_signature_block(job: JobOpportunityInput, profile: CandidateProfile) -> str:
     exp_years = int(profile.total_experience_years)
-    return (
-        f"Best regards,\n"
-        f"{profile.full_name}\n"
-        f"{profile.designation} | {exp_years} Years of Experience\n"
-        f"Mobile: +91 {profile.phone}\n"
-        f"Email: {profile.email}\n"
-        f"LinkedIn: {profile.linkedin_url}\n"
-        f"Portfolio: {profile.portfolio_url}\n"
-        f"Job Reference: {job.source_url}"
-    )
+    lines = [
+        "Best regards,",
+        profile.full_name,
+        f"{profile.designation} | {exp_years} Years of Experience",
+        f"Mobile: +91 {profile.phone}",
+        f"Email: {profile.email}",
+        f"LinkedIn: {profile.linkedin_url}",
+        f"Portfolio: {profile.portfolio_url}",
+    ]
+    github_url = (getattr(profile, "github_url", "") or "").strip()
+    if github_url:
+        lines.append(f"GitHub: {github_url}")
+    if _has_job_reference_url(job.source_url):
+        lines.append(f"Job Reference: {job.source_url.strip()}")
+    return "\n".join(lines)
 
 
 def _ensure_paragraph_spacing(prose: str) -> str:
@@ -212,7 +223,7 @@ def _enforce_verified_email_body(body: str, job: JobOpportunityInput, profile: C
     filtered_lines = [
         line
         for line in cleaned.splitlines()
-        if not re.match(r"^\s*(?:mobile|phone|email|linkedin|portfolio|job\s*reference)\s*:", line, re.IGNORECASE)
+        if not re.match(r"^\s*(?:mobile|phone|email|linkedin|portfolio|github|job\s*reference)\s*:", line, re.IGNORECASE)
     ]
     prose = _ensure_paragraph_spacing("\n".join(filtered_lines).strip())
     return f"{prose}\n\n{_build_signature_block(job, profile)}"
@@ -229,7 +240,7 @@ def _enforce_verified_cover_letter(cover_letter: str, profile: CandidateProfile)
     filtered_lines = [
         line
         for line in cleaned.splitlines()
-        if not re.match(r"^\s*(?:mobile|phone|email|linkedin|portfolio|job\s*reference)\s*:", line, re.IGNORECASE)
+        if not re.match(r"^\s*(?:mobile|phone|email|linkedin|portfolio|github|job\s*reference)\s*:", line, re.IGNORECASE)
     ]
     prose = _ensure_paragraph_spacing("\n".join(filtered_lines).strip())
     return f"{prose}\n\nSincerely,\n{profile.full_name}"
@@ -247,6 +258,7 @@ def _generate_with_gemini(
 
         sanitized_jd = sanitize_job_description(job.job_description)
         facts = _build_verified_profile_facts(profile, scoring)
+        job_ref_line = f"- Job Reference URL: {job.source_url.strip()}\n" if _has_job_reference_url(job.source_url) else ""
         prompt = (
             "You are writing a concise, professional job application email and formal cover letter for a candidate.\n"
             "STRICT GROUNDING RULES:\n"
@@ -260,7 +272,7 @@ def _generate_with_gemini(
             f"- Company: {job.company}\n"
             f"- Job Title: {job.job_title}\n"
             f"- Location: {job.job_location or 'Unspecified'}\n"
-            f"- Job Reference URL: {job.source_url}\n"
+            f"{job_ref_line}"
             f"- Matched Skills: {', '.join(scoring.matching_skills)}\n"
             f"- Sanitized Job Description:\n{sanitized_jd}\n\n"
             f"VERIFIED CANDIDATE FACTS:\n{facts}\n"
