@@ -431,6 +431,7 @@ export default function App() {
 
   const [appLoading, setAppLoading] = useState(true);
   const [usingCache, setUsingCache] = useState(false);
+  const [busyJobs, setBusyJobs] = useState<Record<string, boolean>>({});
   const [statusMsg, setStatusMsg] = useState('');
   const [auto1Enabled, setAuto1Enabled] = useState(true);
   const [auto2Enabled, setAuto2Enabled] = useState(true);
@@ -678,8 +679,17 @@ export default function App() {
     };
 
     wakeAndLoad();
+
+    // Keep backend awake every 13 minutes while this browser tab is open & visible
+    const keepAliveTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetch(`${API}/health`).catch(() => {});
+      }
+    }, 13 * 60 * 1000);
+
     return () => {
       cancelled = true;
+      window.clearInterval(keepAliveTimer);
     };
   }, [refreshAll]);
 
@@ -921,27 +931,43 @@ export default function App() {
     refreshAll();
   };
 
+  const setJobBusy = (jobId: string, busy: boolean) => {
+    setBusyJobs((prev) => ({ ...prev, [jobId]: busy }));
+  };
+
   const handleApprovalAction = async (jobId: string, action: 'approve' | 'reject' | 'send') => {
-    const res = await fetch(`${API}/api/approvals/${jobId}/${action}`, { method: 'POST' });
-    const data = await res.json();
-    setStatusMsg(`Approval action (${action}): ${data.status} ${data.reason || ''}`);
-    refreshAll();
+    if (busyJobs[jobId]) return;
+    setJobBusy(jobId, true);
+    try {
+      const res = await fetch(`${API}/api/approvals/${jobId}/${action}`, { method: 'POST' });
+      const data = await res.json();
+      setStatusMsg(`Approval action (${action}): ${data.status} ${data.reason || ''}`);
+      refreshAll();
+    } finally {
+      setJobBusy(jobId, false);
+    }
   };
 
   const handleApproveAndSend = async (approval: ApprovalRecord) => {
-    const norm = normalizeApprovalStatus(approval.approval_status);
-    if (norm !== 'Approved' && norm !== 'Sent') {
-      const appRes = await fetch(`${API}/api/approvals/${approval.job_id}/approve`, { method: 'POST' });
-      const appData = await appRes.json();
-      if (!appRes.ok) {
-        setStatusMsg(`Approve failed: ${appData.detail || appData.reason || 'Error'}`);
-        return;
+    if (busyJobs[approval.job_id]) return;
+    setJobBusy(approval.job_id, true);
+    try {
+      const norm = normalizeApprovalStatus(approval.approval_status);
+      if (norm !== 'Approved' && norm !== 'Sent') {
+        const appRes = await fetch(`${API}/api/approvals/${approval.job_id}/approve`, { method: 'POST' });
+        const appData = await appRes.json();
+        if (!appRes.ok) {
+          setStatusMsg(`Approve failed: ${appData.detail || appData.reason || 'Error'}`);
+          return;
+        }
       }
+      const sendRes = await fetch(`${API}/api/approvals/${approval.job_id}/send`, { method: 'POST' });
+      const sendData = await sendRes.json();
+      setStatusMsg(`Approve & Send: ${sendData.status} ${sendData.reason || ''}`);
+      refreshAll();
+    } finally {
+      setJobBusy(approval.job_id, false);
     }
-    const sendRes = await fetch(`${API}/api/approvals/${approval.job_id}/send`, { method: 'POST' });
-    const sendData = await sendRes.json();
-    setStatusMsg(`Approve & Send: ${sendData.status} ${sendData.reason || ''}`);
-    refreshAll();
   };
 
   const startEditApproval = (a: ApprovalRecord) => {
@@ -972,14 +998,24 @@ export default function App() {
   };
 
   const sendToTelegramApproval = async (jobId: string) => {
-    const res = await fetch(`${API}/api/approvals/${jobId}/draft`, { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg(`Cannot queue approval: ${data.detail}`);
-      return;
+    if (busyJobs[jobId]) return;
+    setJobBusy(jobId, true);
+    try {
+      const res = await fetch(`${API}/api/approvals/${jobId}/draft`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(`Cannot queue approval: ${data.detail}`);
+        return;
+      }
+      if (data.status === 'already_drafted') {
+        setStatusMsg(`Approval draft already exists for ${jobId} (duplicate Telegram message prevented).`);
+      } else {
+        setStatusMsg(`Approval draft created for ${jobId} (Telegram delivered: ${data.telegram_card?.delivered ? 'YES' : 'MOCK'})`);
+      }
+      refreshAll();
+    } finally {
+      setJobBusy(jobId, false);
     }
-    setStatusMsg(`Approval draft created for ${jobId} (Telegram delivered: ${data.telegram_card?.delivered ? 'YES' : 'MOCK'})`);
-    refreshAll();
   };
 
   const syncTelegramClicks = async () => {
@@ -2194,8 +2230,12 @@ export default function App() {
                               <div className="actions-row">
                                 <button className="btn sm" onClick={() => viewJobDetails(j)}>View</button>
                                 {j.has_hr_contact !== false ? (
-                                  <button className="btn sm primary" onClick={() => sendToTelegramApproval(j.job_id)}>
-                                    Draft &amp; Telegram
+                                  <button
+                                    className="btn sm primary"
+                                    disabled={Boolean(busyJobs[j.job_id])}
+                                    onClick={() => sendToTelegramApproval(j.job_id)}
+                                  >
+                                    {busyJobs[j.job_id] ? 'Sending…' : 'Draft & Telegram'}
                                   </button>
                                 ) : (
                                   <button
@@ -2392,8 +2432,12 @@ export default function App() {
                       {!selectedApproval ? (
                         <div style={{ marginTop: '0.75rem' }}>
                           <p className="label">No mail draft generated for this job yet.</p>
-                          <button className="btn primary" onClick={() => sendToTelegramApproval(selectedJob.job_id)}>
-                            Generate Mail &amp; Cover Letter Preview
+                          <button
+                            className="btn primary"
+                            disabled={Boolean(busyJobs[selectedJob.job_id])}
+                            onClick={() => sendToTelegramApproval(selectedJob.job_id)}
+                          >
+                            {busyJobs[selectedJob.job_id] ? 'Generating…' : 'Generate Mail & Cover Letter Preview'}
                           </button>
                         </div>
                       ) : editingJobId === selectedApproval.job_id ? (
@@ -2431,11 +2475,25 @@ export default function App() {
                           </div>
 
                           <div className="actions-row">
-                            <button className="btn primary" onClick={() => handleApproveAndSend(selectedApproval)}>
-                              Approve &amp; Send Mail
+                            <button
+                              className="btn primary"
+                              disabled={Boolean(busyJobs[selectedApproval.job_id])}
+                              onClick={() => handleApproveAndSend(selectedApproval)}
+                            >
+                              {busyJobs[selectedApproval.job_id] ? 'Sending…' : 'Approve & Send Mail'}
                             </button>
-                            <button className="btn" onClick={() => startEditApproval(selectedApproval)}>Edit</button>
-                            <button className="btn danger" onClick={() => handleApprovalAction(selectedApproval.job_id, 'reject')}>
+                            <button
+                              className="btn"
+                              disabled={Boolean(busyJobs[selectedApproval.job_id])}
+                              onClick={() => startEditApproval(selectedApproval)}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              className="btn danger"
+                              disabled={Boolean(busyJobs[selectedApproval.job_id])}
+                              onClick={() => handleApprovalAction(selectedApproval.job_id, 'reject')}
+                            >
                               Reject
                             </button>
                           </div>
@@ -2663,10 +2721,34 @@ export default function App() {
                             </details>
                           )}
                           <div className="actions-row">
-                            <button className="btn primary" onClick={() => handleApprovalAction(a.job_id, 'approve')}>Approve</button>
-                            <button className="btn" onClick={() => handleApprovalAction(a.job_id, 'send')}>Send (Dry-Run/Live)</button>
-                            <button className="btn" onClick={() => startEditApproval(a)}>Edit</button>
-                            <button className="btn danger" onClick={() => handleApprovalAction(a.job_id, 'reject')}>Reject</button>
+                            <button
+                              className="btn primary"
+                              disabled={Boolean(busyJobs[a.job_id])}
+                              onClick={() => handleApprovalAction(a.job_id, 'approve')}
+                            >
+                              {busyJobs[a.job_id] ? 'Working…' : 'Approve'}
+                            </button>
+                            <button
+                              className="btn"
+                              disabled={Boolean(busyJobs[a.job_id])}
+                              onClick={() => handleApprovalAction(a.job_id, 'send')}
+                            >
+                              {busyJobs[a.job_id] ? 'Sending…' : 'Send (Dry-Run/Live)'}
+                            </button>
+                            <button
+                              className="btn"
+                              disabled={Boolean(busyJobs[a.job_id])}
+                              onClick={() => startEditApproval(a)}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              className="btn danger"
+                              disabled={Boolean(busyJobs[a.job_id])}
+                              onClick={() => handleApprovalAction(a.job_id, 'reject')}
+                            >
+                              Reject
+                            </button>
                           </div>
                         </>
                       )}

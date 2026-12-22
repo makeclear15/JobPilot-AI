@@ -5,6 +5,7 @@ import hmac
 import inspect
 import os
 import sys
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -26,7 +27,9 @@ from app.services import approval_service
 from app.services.approval_service import (
     build_approval_expiry_iso,
     build_telegram_approval_card,
+    handle_telegram_webhook_update,
     poll_telegram_callbacks_once,
+    register_telegram_webhook,
 )
 from app.services.discovery_engine import DiscoveryRunReport, build_default_sources, run_discovery_cycle
 from app.services.eligibility_engine import _is_non_english, evaluate_eligibility
@@ -66,6 +69,17 @@ sheets_tracker = GoogleSheetsTracker(
 )
 
 _telegram_offset = 0
+_job_locks_guard = threading.Lock()
+_job_locks: Dict[str, threading.Lock] = {}
+
+
+def _get_job_lock(job_id: str) -> threading.Lock:
+    with _job_locks_guard:
+        lock = _job_locks.get(job_id)
+        if lock is None:
+            lock = threading.Lock()
+            _job_locks[job_id] = lock
+        return lock
 
 
 def _utc_now_iso() -> str:
@@ -213,6 +227,7 @@ async def lifespan(_app: FastAPI):
     if (
         settings.telegram_bot_token
         and settings.telegram_chat_id
+        and not settings.telegram_use_webhook
         and "pytest" not in sys.modules
     ):
         task = asyncio.create_task(_telegram_poll_loop())
@@ -684,67 +699,83 @@ def list_approvals() -> List[Dict[str, Any]]:
 
 @app.post("/api/approvals/{job_id}/draft")
 def create_approval_draft(job_id: str):
-    """Generate personalized email draft + cover letter ONLY if HR contact is Verified."""
-    job_row = store.get_job(job_id)
-    if not job_row:
-        raise HTTPException(status_code=404, detail="Job not found.")
-    contacts = [c for c in store.list_hr_contacts() if c["job_id"] == job_id]
-    if not contacts or contacts[0]["verification_status"] != "Verified" or not contacts[0].get("hr_email"):
-        raise HTTPException(status_code=400, detail="Verified HR contact required before entering approval queue.")
+    """Generate personalized email draft + cover letter ONLY if HR contact is Verified (idempotent against double-taps)."""
+    with _get_job_lock(job_id):
+        existing = store.get_email_approval(job_id)
+        if existing and existing.get("approval_status") in ("PENDING", "APPROVED", "SENT"):
+            return {
+                "draft": existing,
+                "telegram_card": {
+                    "job_id": job_id,
+                    "message_text": "",
+                    "actions": [],
+                    "delivery_mode": "deduped",
+                    "delivered": False,
+                },
+                "approval": existing,
+                "status": "already_drafted",
+            }
 
-    profile = get_active_profile()
-    job_input = JobOpportunityInput(
-        job_id=job_id,
-        company=job_row["company"],
-        job_title=job_row["job_title"],
-        job_description=job_row["job_description"],
-        job_location=job_row.get("job_location"),
-        job_source=job_row["job_source"],
-        source_url=job_row["source_url"],
-    )
-    scoring, _, _ = evaluate_with_gemini_and_retry(
-        job_input,
-        profile,
-        api_key=settings.gemini_api_key,
-        model=settings.gemini_model,
-        threshold=settings.score_threshold,
-    )
-    draft = _call_with_supported_kwargs(
-        generate_application_email,
-        job_id,
-        job_input,
-        scoring,
-        contacts[0]["hr_email"],
-        profile,
-        gemini_api_key=settings.gemini_api_key,
-        gemini_model=settings.gemini_model,
-    )
-    expiry = build_approval_expiry_iso(settings.approval_expiry_hours)
-    attachment_path = settings.resume_pdf_path or draft.recommended_resume_version
-    cover_letter_text = getattr(draft, "cover_letter", "") or ""
-    cover_letter_path = getattr(draft, "cover_letter_pdf_path", "") or ""
-    res = store.save_email_draft(
-        job_id=job_id,
-        recipient=draft.recipient,
-        subject=draft.subject,
-        body=draft.body,
-        attachment_version=attachment_path,
-        approval_expiry=expiry,
-        cover_letter_text=cover_letter_text,
-        cover_letter_path=cover_letter_path,
-    )
-    saved = store.get_email_approval(job_id)
-    _sync_approval_to_sheets(job_id)
-    card = build_telegram_approval_card(
-        job_id,
-        job_row,
-        contacts[0],
-        saved or {},
-        settings.telegram_bot_token,
-        settings.telegram_chat_id,
-        deliver_live=bool(settings.telegram_bot_token and settings.telegram_chat_id),
-    )
-    return {"draft": res, "telegram_card": card.model_dump(), "approval": saved}
+        job_row = store.get_job(job_id)
+        if not job_row:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        contacts = [c for c in store.list_hr_contacts() if c["job_id"] == job_id]
+        if not contacts or contacts[0]["verification_status"] != "Verified" or not contacts[0].get("hr_email"):
+            raise HTTPException(status_code=400, detail="Verified HR contact required before entering approval queue.")
+
+        profile = get_active_profile()
+        job_input = JobOpportunityInput(
+            job_id=job_id,
+            company=job_row["company"],
+            job_title=job_row["job_title"],
+            job_description=job_row["job_description"],
+            job_location=job_row.get("job_location"),
+            job_source=job_row["job_source"],
+            source_url=job_row["source_url"],
+        )
+        scoring, _, _ = evaluate_with_gemini_and_retry(
+            job_input,
+            profile,
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            threshold=settings.score_threshold,
+        )
+        draft = _call_with_supported_kwargs(
+            generate_application_email,
+            job_id,
+            job_input,
+            scoring,
+            contacts[0]["hr_email"],
+            profile,
+            gemini_api_key=settings.gemini_api_key,
+            gemini_model=settings.gemini_model,
+        )
+        expiry = build_approval_expiry_iso(settings.approval_expiry_hours)
+        attachment_path = settings.resume_pdf_path or draft.recommended_resume_version
+        cover_letter_text = getattr(draft, "cover_letter", "") or ""
+        cover_letter_path = getattr(draft, "cover_letter_pdf_path", "") or ""
+        res = store.save_email_draft(
+            job_id=job_id,
+            recipient=draft.recipient,
+            subject=draft.subject,
+            body=draft.body,
+            attachment_version=attachment_path,
+            approval_expiry=expiry,
+            cover_letter_text=cover_letter_text,
+            cover_letter_path=cover_letter_path,
+        )
+        saved = store.get_email_approval(job_id)
+        _sync_approval_to_sheets(job_id)
+        card = build_telegram_approval_card(
+            job_id,
+            job_row,
+            contacts[0],
+            saved or {},
+            settings.telegram_bot_token,
+            settings.telegram_chat_id,
+            deliver_live=bool(settings.telegram_bot_token and settings.telegram_chat_id),
+        )
+        return {"draft": res, "telegram_card": card.model_dump(), "approval": saved}
 
 
 @app.put("/api/approvals/{job_id}/edit")
@@ -818,6 +849,49 @@ def poll_telegram_updates():
     if outcomes:
         _sync_telegram_outcomes_to_sheets(outcomes)
     return {"processed": len(outcomes), "outcomes": outcomes}
+
+
+@app.post("/webhooks/telegram")
+async def telegram_approval_webhook(request: Request):
+    """Telegram webhook endpoint for JobPilot Approval bot (outside /api/* so approvals wake Render anytime)."""
+    expected_secret = settings.telegram_webhook_secret.strip()
+    if expected_secret:
+        provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_secret):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret token.")
+    try:
+        update = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+    result = await asyncio.to_thread(
+        handle_telegram_webhook_update,
+        update,
+        store,
+        bot_token=settings.telegram_bot_token,
+        chat_id=settings.telegram_chat_id,
+        dry_run=settings.dry_run_emails,
+        gmail_credentials_path=settings.gmail_credentials_path,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
+        resume_pdf_path=settings.resume_pdf_path,
+        sheets_tracker=sheets_tracker,
+    )
+    if result.get("outcomes"):
+        _sync_telegram_outcomes_to_sheets(result["outcomes"])
+    return {"ok": True, **result}
+
+
+@app.post("/api/telegram/webhook/register")
+def register_approval_bot_webhook(req: "QuizWebhookRegisterRequest"):
+    """One-time helper to register the Approval Telegram bot webhook URL."""
+    if not settings.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN is not configured.")
+    return register_telegram_webhook(
+        bot_token=settings.telegram_bot_token,
+        webhook_url=req.webhook_url,
+        secret_token=settings.telegram_webhook_secret,
+    )
 
 
 class QuizWebhookRegisterRequest(BaseModel):

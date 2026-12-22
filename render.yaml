@@ -26,6 +26,10 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: TELEGRAM_USE_WEBHOOK
+        value: "false"
       - key: QUIZ_BOT_TOKEN
         sync: false
       - key: QUIZ_WEBHOOK_SECRET
@@ -61,4 +65,4 @@ services:
       - key: RESUME_PDF_PATH
         value: ../resumes/Dinesh_Palani_Resume.pdf
       - key: DRY_RUN_EMAILS
-        value: "true"
+        value: "false"

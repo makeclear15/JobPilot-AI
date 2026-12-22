@@ -100,7 +100,7 @@ async function keepAlive(env) {
 export default {
   async scheduled(controller, env, ctx) {
     console.log(`Cron triggered: ${controller.cron} at ${new Date(controller.scheduledTime).toISOString()}`);
-    if (controller.cron === "*/13 * * * *") {
+    if (controller.cron.startsWith("*/13")) {
       ctx.waitUntil(keepAlive(env));
     } else {
       ctx.waitUntil(runDiscovery(env));
@@ -111,8 +111,8 @@ export default {
     return Response.json({
       ok: true,
       service: "jobpilot-cron-scheduler",
-      schedules_utc: ["*/13 * * * *", "0 5,8,11 * * *"],
-      schedules_ist: ["Keep-alive every 13 min", "10:30 AM IST", "1:30 PM IST", "4:30 PM IST"],
+      schedules_utc: ["*/13 3-11 * * *", "0 5,8,11 * * *"],
+      schedules_ist: ["Keep-alive every 13 min (8:30 AM - 5:29 PM IST)", "10:30 AM IST", "1:30 PM IST", "4:30 PM IST"],
     });
   },
 };
