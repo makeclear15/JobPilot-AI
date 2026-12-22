@@ -4,9 +4,9 @@ compatibility_date = "2025-01-01"
 
 [triggers]
 # Cloudflare Cron Triggers always run in UTC:
-#   */13 * * * *    -> Lightweight /health keep-alive ping every 13 min (prevents 15-min free-tier sleep)
+#   */13 3-11 * * * -> Keep-alive /health ping every 13 min from 8:30 AM – 5:29 PM IST (03:00–11:59 UTC)
 #   0 5,8,11 * * *  -> Job Discovery + Telegram poll at 10:30 AM, 1:30 PM, 4:30 PM IST
-crons = ["*/13 * * * *", "0 5,8,11 * * *"]
+crons = ["*/13 3-11 * * *", "0 5,8,11 * * *"]
 
 [vars]
 BACKEND_URL = "https://jobpilot-ai-backend-e2l6.onrender.com"

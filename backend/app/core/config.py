@@ -24,6 +24,8 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    telegram_webhook_secret: str = ""
+    telegram_use_webhook: bool = False
 
     quiz_bot_token: str = ""
     quiz_webhook_secret: str = ""

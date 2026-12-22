@@ -667,6 +667,126 @@ def handle_telegram_callback_data(
     return {"status": "ignored", "reason": f"Unsupported action: {action}"}
 
 
+def _process_callback_query(
+    cq: Dict[str, Any],
+    store: SQLiteStore,
+    bot_token: str,
+    chat_id: str,
+    dry_run: bool = True,
+    gmail_credentials_path: str = "",
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-3.5-flash-lite",
+    resume_pdf_path: str = "",
+    sheets_tracker: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate chat_id, execute callback action, answer callback query, and send status message."""
+    from_chat = str(cq.get("message", {}).get("chat", {}).get("id", ""))
+    if from_chat != str(chat_id):
+        return None
+
+    outcome = handle_telegram_callback_data(
+        store,
+        cq.get("data", ""),
+        dry_run=dry_run,
+        gmail_credentials_path=gmail_credentials_path,
+        bot_token=bot_token,
+        chat_id=chat_id,
+        deliver_live=True,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        resume_pdf_path=resume_pdf_path,
+        sheets_tracker=sheets_tracker,
+    )
+
+    try:
+        request_with_retry(
+            "POST",
+            f"https://api.telegram.org/bot{bot_token}/answerCallbackQuery",
+            max_attempts=2,
+            json={"callback_query_id": cq["id"], "text": f"{outcome.get('action', 'done')}: {outcome.get('status')}"},
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log_error(logger, "telegram_answer_callback", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
+
+    # Rich card actions already post their own interactive cards on success
+    if outcome.get("status") not in ("detail_sent", "approval_card_sent") and not outcome.get("detail_sent"):
+        try:
+            job_id_lbl = _html.escape(str(outcome.get("job_id") or ""))
+            act_lbl = _html.escape(str(outcome.get("action") or "action"))
+            stat_lbl = _html.escape(str(outcome.get("status") or "done"))
+            request_with_retry(
+                "POST",
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                max_attempts=2,
+                json={
+                    "chat_id": chat_id,
+                    "parse_mode": "HTML",
+                    "text": f"ℹ️ <b>JobPilot AI</b>  •  <code>{job_id_lbl}</code>\n{act_lbl} → <b>{stat_lbl}</b>",
+                },
+                timeout=10,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_error(logger, "telegram_send_outcome", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
+
+    return outcome
+
+
+def handle_telegram_webhook_update(
+    update: Dict[str, Any],
+    store: SQLiteStore,
+    bot_token: str,
+    chat_id: str,
+    dry_run: bool = True,
+    gmail_credentials_path: str = "",
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-3.5-flash-lite",
+    resume_pdf_path: str = "",
+    sheets_tracker: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Process a single Telegram webhook update so approvals/actions wake Render anytime."""
+    if not bot_token or not chat_id:
+        return {"processed": 0, "outcomes": [], "reason": "Telegram bot token or chat_id not configured."}
+
+    cq = update.get("callback_query")
+    if not cq:
+        return {"processed": 0, "outcomes": [], "reason": "No callback_query in update."}
+
+    outcome = _process_callback_query(
+        cq,
+        store,
+        bot_token=bot_token,
+        chat_id=chat_id,
+        dry_run=dry_run,
+        gmail_credentials_path=gmail_credentials_path,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        resume_pdf_path=resume_pdf_path,
+        sheets_tracker=sheets_tracker,
+    )
+    if outcome is None:
+        return {"processed": 0, "outcomes": [], "reason": "Unauthorized chat_id."}
+    return {"processed": 1, "outcomes": [outcome]}
+
+
+def register_telegram_webhook(bot_token: str, webhook_url: str, secret_token: str = "") -> Dict[str, Any]:
+    """Register the Telegram webhook URL for the approval bot (replaces polling)."""
+    payload: Dict[str, Any] = {
+        "url": webhook_url.strip(),
+        "allowed_updates": ["callback_query"],
+    }
+    if secret_token.strip():
+        payload["secret_token"] = secret_token.strip()
+    resp = request_with_retry(
+        "POST",
+        f"https://api.telegram.org/bot{bot_token}/setWebhook",
+        max_attempts=2,
+        json=payload,
+        timeout=15,
+    )
+    return resp.json()
+
+
 def poll_telegram_callbacks_once(
     store: SQLiteStore,
     bot_token: str,
@@ -707,54 +827,19 @@ def poll_telegram_callbacks_once(
         cq = upd.get("callback_query")
         if not cq:
             continue
-        from_chat = str(cq.get("message", {}).get("chat", {}).get("id", ""))
-        if from_chat != str(chat_id):
-            continue
-
-        outcome = handle_telegram_callback_data(
+        outcome = _process_callback_query(
+            cq,
             store,
-            cq.get("data", ""),
-            dry_run=dry_run,
-            gmail_credentials_path=gmail_credentials_path,
             bot_token=bot_token,
             chat_id=chat_id,
-            deliver_live=True,
+            dry_run=dry_run,
+            gmail_credentials_path=gmail_credentials_path,
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
             resume_pdf_path=resume_pdf_path,
             sheets_tracker=sheets_tracker,
         )
-        results.append(outcome)
-
-        try:
-            request_with_retry(
-                "POST",
-                f"https://api.telegram.org/bot{bot_token}/answerCallbackQuery",
-                max_attempts=2,
-                json={"callback_query_id": cq["id"], "text": f"{outcome.get('action', 'done')}: {outcome.get('status')}"},
-                timeout=10,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log_error(logger, "telegram_answer_callback", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
-
-        # Rich card actions already post their own interactive cards on success
-        if outcome.get("status") not in ("detail_sent", "approval_card_sent") and not outcome.get("detail_sent"):
-            try:
-                job_id_lbl = _html.escape(str(outcome.get("job_id") or ""))
-                act_lbl = _html.escape(str(outcome.get("action") or "action"))
-                stat_lbl = _html.escape(str(outcome.get("status") or "done"))
-                request_with_retry(
-                    "POST",
-                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                    max_attempts=2,
-                    json={
-                        "chat_id": chat_id,
-                        "parse_mode": "HTML",
-                        "text": f"ℹ️ <b>JobPilot AI</b>  •  <code>{job_id_lbl}</code>\n{act_lbl} → <b>{stat_lbl}</b>",
-                    },
-                    timeout=10,
-                )
-            except Exception as exc:  # noqa: BLE001
-                log_error(logger, "telegram_send_outcome", exc, context_id=str(outcome.get("job_id") or ""), warn_only=True)
+        if outcome is not None:
+            results.append(outcome)
 
     return next_offset, results

@@ -678,8 +678,17 @@ export default function App() {
     };
 
     wakeAndLoad();
+
+    // Keep backend awake every 13 minutes while this browser tab is open & visible
+    const keepAliveTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetch(`${API}/health`).catch(() => {});
+      }
+    }, 13 * 60 * 1000);
+
     return () => {
       cancelled = true;
+      window.clearInterval(keepAliveTimer);
     };
   }, [refreshAll]);
 

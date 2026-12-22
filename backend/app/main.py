@@ -26,7 +26,9 @@ from app.services import approval_service
 from app.services.approval_service import (
     build_approval_expiry_iso,
     build_telegram_approval_card,
+    handle_telegram_webhook_update,
     poll_telegram_callbacks_once,
+    register_telegram_webhook,
 )
 from app.services.discovery_engine import DiscoveryRunReport, build_default_sources, run_discovery_cycle
 from app.services.eligibility_engine import _is_non_english, evaluate_eligibility
@@ -213,6 +215,7 @@ async def lifespan(_app: FastAPI):
     if (
         settings.telegram_bot_token
         and settings.telegram_chat_id
+        and not settings.telegram_use_webhook
         and "pytest" not in sys.modules
     ):
         task = asyncio.create_task(_telegram_poll_loop())
@@ -818,6 +821,49 @@ def poll_telegram_updates():
     if outcomes:
         _sync_telegram_outcomes_to_sheets(outcomes)
     return {"processed": len(outcomes), "outcomes": outcomes}
+
+
+@app.post("/webhooks/telegram")
+async def telegram_approval_webhook(request: Request):
+    """Telegram webhook endpoint for JobPilot Approval bot (outside /api/* so approvals wake Render anytime)."""
+    expected_secret = settings.telegram_webhook_secret.strip()
+    if expected_secret:
+        provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_secret):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret token.")
+    try:
+        update = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+    result = await asyncio.to_thread(
+        handle_telegram_webhook_update,
+        update,
+        store,
+        bot_token=settings.telegram_bot_token,
+        chat_id=settings.telegram_chat_id,
+        dry_run=settings.dry_run_emails,
+        gmail_credentials_path=settings.gmail_credentials_path,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
+        resume_pdf_path=settings.resume_pdf_path,
+        sheets_tracker=sheets_tracker,
+    )
+    if result.get("outcomes"):
+        _sync_telegram_outcomes_to_sheets(result["outcomes"])
+    return {"ok": True, **result}
+
+
+@app.post("/api/telegram/webhook/register")
+def register_approval_bot_webhook(req: "QuizWebhookRegisterRequest"):
+    """One-time helper to register the Approval Telegram bot webhook URL."""
+    if not settings.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN is not configured.")
+    return register_telegram_webhook(
+        bot_token=settings.telegram_bot_token,
+        webhook_url=req.webhook_url,
+        secret_token=settings.telegram_webhook_secret,
+    )
 
 
 class QuizWebhookRegisterRequest(BaseModel):
