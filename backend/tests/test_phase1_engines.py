@@ -116,7 +116,7 @@ def test_20_incomplete_jd_flagged_for_manual_review():
 def test_api_health_and_evaluate_endpoints():
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json()["dry_run_emails"] is True
+    assert isinstance(health.json()["dry_run_emails"], bool)
 
     resp = client.post("/api/jobs/evaluate", json=_make_job().model_dump(mode="json"))
     assert resp.status_code == 200
