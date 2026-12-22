@@ -998,7 +998,7 @@ export default function App() {
     }
     setStatusMsg(`Updated email draft for ${jobId}.`);
     setEditingJobId(null);
-    refreshAll();
+    await refreshAll();
   };
 
   const sendToTelegramApproval = async (jobId: string) => {
