@@ -6,8 +6,10 @@ Replaces `.github/workflows/auto-discovery.yml` with a **Cloudflare Workers Cron
 
 | Local Time (IST) | UTC Cron Expression | Action |
 |---|---|---|
-| **10:00 AM IST** | `30 4 * * *` | Wake backend → run discovery → poll Telegram |
-| **5:00 PM IST** | `30 11 * * *` | Wake backend → run discovery → poll Telegram |
+| **8:30 AM – 5:29 PM IST** (every 13 min) | `*/13 3-11 * * *` | Keep-alive `GET /health` ping (up to 2-minute cold-start retry budget) |
+| **10:30 AM IST** | `0 5,8,11 * * *` | Wake backend → run discovery → poll Telegram |
+| **1:30 PM IST** | `0 5,8,11 * * *` | Wake backend → run discovery → poll Telegram |
+| **4:30 PM IST** | `0 5,8,11 * * *` | Wake backend → run discovery → poll Telegram |
 
 ## Deploy
 
@@ -37,7 +39,11 @@ npx wrangler dev --test-scheduled
 Then in another terminal:
 
 ```bash
-curl "http://localhost:8787/__scheduled?cron=30+4+*+*+*"
+# Test discovery cron (10:30 AM IST / 05:00 UTC)
+curl "http://localhost:8787/__scheduled?cron=0+5+*+*+*"
+
+# Test keep-alive cron
+curl "http://localhost:8787/__scheduled?cron=*/13+3-11+*+*+*"
 ```
 
 ## View Logs
