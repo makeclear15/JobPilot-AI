@@ -317,3 +317,43 @@ def test_quiz_topic_tables_crud_and_seeding():
     except ValueError:
         pass
     store.close()
+
+
+def test_interview_pattern_prompt_allows_repeated_questions():
+    store = SQLiteStore(":memory:")
+    store.record_quiz_question(None, "C#", "medium", "What is CLR?", "on_demand")
+    captured_prompts = []
+
+    def _capture(prompt: str) -> str:
+        captured_prompts.append(prompt)
+        return json.dumps(
+            {
+                "questions": [
+                    {
+                        "topic": "C#",
+                        "difficulty": "medium",
+                        "question": "What is CLR?",
+                        "options": ["Common Language Runtime", "CSS Layout Rule", "Cache Lock Ring", "Core Loop Runner"],
+                        "correct_option_id": 0,
+                        "explanation": "CLR manages .NET code execution, memory, and type safety.",
+                    }
+                ]
+            }
+        )
+
+    res = run_quiz_batch(
+        store,
+        DEFAULT_PROFILE,
+        bot_token="",
+        chat_id="",
+        batch_size=1,
+        source="on_demand",
+        deliver_live=False,
+        llm_callable=_capture,
+    )
+    assert res["status"] == "sent"
+    assert res["sent_count"] == 1
+    assert len(captured_prompts) == 1
+    assert "interview" in captured_prompts[0].lower()
+    assert "Do NOT repeat" not in captured_prompts[0]
+    store.close()
