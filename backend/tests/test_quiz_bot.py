@@ -357,3 +357,116 @@ def test_interview_pattern_prompt_allows_repeated_questions():
     assert "interview" in captured_prompts[0].lower()
     assert "Do NOT repeat" not in captured_prompts[0]
     store.close()
+
+
+def test_study_note_sent_before_quiz_polls_and_in_fallback():
+    store = SQLiteStore(":memory:")
+    payload_with_note = json.dumps(
+        {
+            "study_note": "• ASP.NET Core: Scoped lifetime creates one instance per HTTP request.\n• C#: await yields control without blocking the thread.",
+            "questions": [
+                {
+                    "topic": "ASP.NET Core",
+                    "difficulty": "easy",
+                    "question": "Which DI lifetime creates one instance per HTTP request?",
+                    "options": ["Scoped", "Singleton", "Transient", "Static"],
+                    "correct_option_id": 0,
+                    "explanation": "AddScoped creates one instance per HTTP request.",
+                },
+                {
+                    "topic": "C#",
+                    "difficulty": "medium",
+                    "question": "Which keyword yields an async method without blocking?",
+                    "options": ["await", "lock", "yield", "volatile"],
+                    "correct_option_id": 0,
+                    "explanation": "await suspends execution asynchronously.",
+                },
+                {
+                    "topic": "SQL Server",
+                    "difficulty": "medium",
+                    "question": "How many clustered indexes can a SQL Server table have?",
+                    "options": ["Only 1", "Up to 5", "Up to 999", "Unlimited"],
+                    "correct_option_id": 0,
+                    "explanation": "Only one clustered index defines physical row order.",
+                },
+            ],
+        }
+    )
+
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {"ok": True}
+
+    with patch("app.services.quiz_bot.request_with_retry", return_value=mock_resp) as mock_http:
+        res = run_quiz_batch(
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            chat_id="12345",
+            batch_size=3,
+            source="scheduled",
+            batch_key="2026-12-24_10:30",
+            deliver_live=True,
+            llm_callable=lambda _p: payload_with_note,
+        )
+        assert res["status"] == "note_sent"
+        assert res["sent_count"] == 0
+        assert res["pending_count"] == 3
+        assert res["batch_token"]
+        assert "Scoped lifetime" in res["study_note"]
+        assert store.has_quiz_batch_sent("2026-12-24_10:30") is True
+
+        # Only 1 sendMessage (study note + Start 3-Question Test button) was sent initially
+        assert mock_http.call_count == 1
+        note_body = mock_http.call_args_list[0].kwargs["json"]
+        assert "Quick Concept Note" in note_body["text"]
+        btn = note_body["reply_markup"]["inline_keyboard"][0][0]
+        assert btn["text"] == "📝 Start 3-Question Test"
+        assert btn["callback_data"] == f"quiz:start:{res['batch_token']}"
+
+        # User taps 'Start 3-Question Test' -> sends 3 polls + 1 footer (4 calls, total 5)
+        res_start = handle_quiz_webhook_update(
+            {"callback_query": {"id": "cb-start", "data": btn["callback_data"], "message": {"chat": {"id": 12345}}}},
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            allowed_chat_id="12345",
+            deliver_live=True,
+        )
+        assert res_start["status"] == "sent"
+        assert res_start["sent_count"] == 3
+        # 1 note + 1 answerCallbackQuery + 3 sendPoll + 1 footer = 6
+        assert mock_http.call_count == 6
+
+        # Double-tapping the same Start button does not resend polls
+        res_dup = handle_quiz_webhook_update(
+            {"callback_query": {"id": "cb-start2", "data": btn["callback_data"], "message": {"chat": {"id": 12345}}}},
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            allowed_chat_id="12345",
+            deliver_live=True,
+        )
+        assert res_dup["status"] == "already_started"
+        assert res_dup["sent_count"] == 0
+
+    # Single-topic-per-batch check: all 3 slots share one topic when no topic_override is passed
+    from app.services.quiz_bot import pick_topics_and_difficulties
+
+    pairs = pick_topics_and_difficulties(["C#", "Angular", "SQL Server"], batch_size=3)
+    assert len(pairs) == 3
+    assert len({t for t, _d in pairs}) == 1
+
+    # Fallback mode also builds a brief study_note matching the questions
+    res_fb = run_quiz_batch(
+        store,
+        DEFAULT_PROFILE,
+        bot_token="",
+        chat_id="",
+        batch_size=3,
+        source="on_demand",
+        deliver_live=False,
+        llm_callable=lambda _p: (_ for _ in ()).throw(RuntimeError("down")),
+    )
+    assert res_fb["mode"] == "fallback_bank"
+    assert res_fb["study_note"].startswith("• ")
+    store.close()

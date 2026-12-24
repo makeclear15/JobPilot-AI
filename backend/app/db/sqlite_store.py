@@ -169,6 +169,12 @@ class SQLiteStore:
                 topic TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pending_quiz_batches (
+                token TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         # Safe ALTER TABLE migrations for pre-existing databases
@@ -754,6 +760,29 @@ class SQLiteStore:
             (batch_key, topic, difficulty, q_hash, question_text, source, _utc_now_iso()),
         )
         self._conn.commit()
+
+    def save_pending_quiz_batch(self, token: str, payload: Dict[str, Any]) -> None:
+        """Persist a generated quiz batch until the user taps Start 3-Question Test."""
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO pending_quiz_batches (token, payload_json, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (token, json.dumps(payload), _utc_now_iso()),
+        )
+        self._conn.commit()
+
+    def pop_pending_quiz_batch(self, token: str) -> Optional[Dict[str, Any]]:
+        """Atomically fetch and remove a pending quiz batch so double-taps cannot resend it."""
+        row = self._conn.execute(
+            "SELECT payload_json FROM pending_quiz_batches WHERE token = ?",
+            (token,),
+        ).fetchone()
+        if not row:
+            return None
+        self._conn.execute("DELETE FROM pending_quiz_batches WHERE token = ?", (token,))
+        self._conn.commit()
+        return json.loads(str(row["payload_json"]))
 
     _QUIZ_TOPIC_TABLES = {
         "custom": "custom_quiz_topics",

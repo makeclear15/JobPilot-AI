@@ -238,6 +238,13 @@ class PostgresStore:
                 created_at TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS pending_quiz_batches (
+                token TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
         ]
         with self._lock:
             conn = self._ensure_conn()
@@ -861,6 +868,30 @@ class PostgresStore:
             (batch_key, topic, difficulty, q_hash, question_text, source, _utc_now_iso()),
             commit=True,
         )
+
+    def save_pending_quiz_batch(self, token: str, payload: Dict[str, Any]) -> None:
+        """Persist a generated quiz batch until the user taps Start 3-Question Test."""
+        self._run(
+            """
+            INSERT INTO pending_quiz_batches (token, payload_json, created_at)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (token) DO UPDATE SET payload_json = EXCLUDED.payload_json, created_at = EXCLUDED.created_at
+            """,
+            (token, json.dumps(payload), _utc_now_iso()),
+            commit=True,
+        )
+
+    def pop_pending_quiz_batch(self, token: str) -> Optional[Dict[str, Any]]:
+        """Atomically fetch and remove a pending quiz batch so double-taps cannot resend it."""
+        row = self._run(
+            "DELETE FROM pending_quiz_batches WHERE token = %s RETURNING payload_json",
+            (token,),
+            fetch="one",
+            commit=True,
+        )
+        if not row:
+            return None
+        return json.loads(str(row["payload_json"]))
 
     _QUIZ_TOPIC_TABLES = {
         "custom": "custom_quiz_topics",

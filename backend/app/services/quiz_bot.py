@@ -2,6 +2,7 @@
 
 import json
 import random
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ IST_TZ = timezone(IST_OFFSET, name="IST")
 TELEGRAM_MAX_QUESTION_LEN = 300
 TELEGRAM_MAX_OPTION_LEN = 100
 TELEGRAM_MAX_EXPLANATION_LEN = 200
+TELEGRAM_MAX_STUDY_NOTE_LEN = 1200
 
 DIFFICULTY_ROTATION = ("easy", "medium", "hard")
 
@@ -118,7 +120,18 @@ class QuizQuestion(BaseModel):
 
 
 class QuizBatchPayload(BaseModel):
+    study_note: str = Field(default="")
     questions: List[QuizQuestion] = Field(..., min_length=1)
+
+
+def _normalize_study_note(text: str) -> str:
+    """Clean and bound the brief pre-quiz concept note for mobile Telegram reading."""
+    lines = [" ".join(line.split()).strip() for line in (text or "").splitlines()]
+    non_empty = [line for line in lines if line]
+    joined = "\n".join(non_empty).strip()
+    if len(joined) <= TELEGRAM_MAX_STUDY_NOTE_LEN:
+        return joined
+    return joined[: TELEGRAM_MAX_STUDY_NOTE_LEN - 1].rstrip() + "…"
 
 
 def _truncate(text: str, max_len: int) -> str:
@@ -180,7 +193,7 @@ def pick_topics_and_difficulties(
     rng: Optional[random.Random] = None,
     topic_override: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
-    """Select distinct random skills (or a specific requested topic) paired with rotated difficulty."""
+    """Select one topic for the entire batch paired with rotated difficulty."""
     r = rng or random
     count = max(1, int(batch_size))
     diffs = list(DIFFICULTY_ROTATION)
@@ -192,40 +205,42 @@ def pick_topics_and_difficulties(
     pool = [s.strip() for s in (skills or []) if s and s.strip()]
     if not pool:
         pool = list(DEFAULT_PROFILE.core_skills)
-    if len(pool) >= count:
-        chosen = r.sample(pool, count)
-    else:
-        chosen = [r.choice(pool) for _ in range(count)]
-    return [(topic, diffs[i % len(diffs)]) for i, topic in enumerate(chosen)]
+    chosen_topic = r.choice(pool)
+    return [(chosen_topic, diffs[i % len(diffs)]) for i in range(count)]
 
 
 def _build_quiz_prompt(
     pairs: List[Tuple[str, str]],
     recent_questions: Optional[List[str]] = None,
 ) -> str:
-    """Build an interview-question-pattern MCQ prompt (repeats allowed)."""
+    """Build an interview-question-pattern MCQ prompt with a brief pre-quiz concept note."""
     _ = recent_questions  # Repeated high-frequency interview questions are intentionally allowed.
     topics_block = "\n".join(
         f"- Question {i + 1}: topic=\"{topic}\", difficulty=\"{diff}\""
         for i, (topic, diff) in enumerate(pairs)
     )
 
+    batch_topic = pairs[0][0] if pairs else "Software Engineering"
     return (
-        "Generate real-world technical interview questions in MCQ format for a software engineer with 2-4 years of experience.\n"
-        "Use a genuine interviewer question pattern: high-frequency interview questions, practical scenario/debugging questions, "
-        "architecture or trade-off questions ('Why use X over Y?', 'What happens when...?'), and core concept checks commonly asked in live interviews.\n"
+        f"You are preparing a quick read-and-test micro-lesson on ONE focused topic: \"{batch_topic}\" "
+        "for a software engineer with 2-4 years of experience.\n"
+        f"Step 1: Write a SHORT, brief concept note (`study_note`) teaching 2-3 key interview concepts within \"{batch_topic}\" "
+        "(2-3 short bullet points, 1-2 crisp sentences per bullet, total <= 650 chars, plain text with '• ' bullets).\n"
+        f"Step 2: Generate EXACTLY one real-world technical interview MCQ on \"{batch_topic}\" per slot below, "
+        "directly testing the concepts taught in `study_note` so the candidate can read the short note and immediately take the quick 3-question test.\n"
+        "Use a genuine interviewer question pattern (practical scenario/debugging, trade-off 'Why X over Y?', 'What happens when...?').\n"
         "Repeating classic or high-frequency interview questions from earlier sessions is completely fine.\n"
-        "Create EXACTLY one interview question for each slot below:\n"
+        "Slots:\n"
         f"{topics_block}\n\n"
         "Strict rules:\n"
-        "1. Return ONLY valid JSON with key \"questions\" containing an array of objects.\n"
-        "2. Each object must have: topic (string), difficulty (easy|medium|hard), "
-        "question (string, SHORT 1-line interview question: ideally <= 80 chars, STRICT MAX 100 chars so it fits cleanly on one line), "
+        "1. Return ONLY valid JSON with keys \"study_note\" (string) and \"questions\" (array of objects).\n"
+        f"2. `study_note` must be brief, clear, and cover the key concepts of \"{batch_topic}\" tested in `questions` (<= 650 chars).\n"
+        "3. Each question object must have: topic (string), difficulty (easy|medium|hard), "
+        "question (string, SHORT 1-line interview question: ideally <= 80 chars, STRICT MAX 100 chars), "
         "options (array of EXACTLY 4 distinct strings, each MAX 90 chars), "
         "correct_option_id (integer 0, 1, 2, or 3), explanation (string, MAX 180 chars).\n"
-        "3. Exactly 1 option is the best interview answer and 3 are realistic wrong distractors.\n"
-        "4. Focus on practical interview patterns (no obscure trivia or trick wording).\n"
-        "5. Keep every question super concise and easy to scan on mobile (no multi-sentence preambles).\n"
+        "4. Exactly 1 option is the best interview answer and 3 are realistic wrong distractors.\n"
+        "5. Keep both `study_note` and every question concise and easy to scan on mobile.\n"
     )
 
 
@@ -274,12 +289,14 @@ def _call_gemini_quiz(api_key: str, model: str, prompt: str) -> str:
     return interaction.output_text or ""
 
 
-def _parse_quiz_batch(raw_text: str, expected_count: int) -> List[QuizQuestion]:
+def _parse_quiz_batch(raw_text: str, expected_count: int) -> Tuple[str, List[QuizQuestion]]:
     cleaned = (raw_text or "").strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`").removeprefix("json").strip()
     parsed = QuizBatchPayload.model_validate(json.loads(cleaned))
-    return [normalize_quiz_question(q) for q in parsed.questions[:expected_count]]
+    note = _normalize_study_note(parsed.study_note)
+    questions = [normalize_quiz_question(q) for q in parsed.questions[:expected_count]]
+    return note, questions
 
 
 def _fallback_questions(
@@ -287,17 +304,69 @@ def _fallback_questions(
     recent_questions: Optional[List[str]] = None,
     rng: Optional[random.Random] = None,
     topic_override: Optional[str] = None,
-) -> List[QuizQuestion]:
+) -> Tuple[str, List[QuizQuestion]]:
     _ = recent_questions  # Repeated interview questions are allowed.
     r = rng or random
     forced = (topic_override or "").strip().lower()
     base_pool = list(_FALLBACK_BANK)
-    if forced:
-        matched = [item for item in base_pool if forced in item["topic"].lower() or forced in item["question"].lower()]
-        if matched:
-            base_pool = matched + [item for item in base_pool if item not in matched]
+    if not forced:
+        chosen_topic = r.choice(sorted({item["topic"] for item in base_pool}))
+        forced = chosen_topic.lower()
+    matched = [item for item in base_pool if forced in item["topic"].lower() or forced in item["question"].lower()]
+    if matched:
+        base_pool = matched + [item for item in base_pool if item not in matched]
     chosen = r.sample(base_pool, min(count, len(base_pool)))
-    return [shuffle_question_options(normalize_quiz_question(QuizQuestion(**item)), r) for item in chosen]
+    questions = [shuffle_question_options(normalize_quiz_question(QuizQuestion(**item)), r) for item in chosen]
+    bullets = [f"• {q.topic}: {q.explanation}" for q in questions if q.explanation]
+    note = _normalize_study_note("\n".join(bullets))
+    return note, questions
+
+
+def generate_quiz_batch(
+    skills: List[str],
+    batch_size: int = 3,
+    recent_questions: Optional[List[str]] = None,
+    groq_api_key: str = "",
+    groq_model: str = "openai/gpt-oss-20b",
+    gemini_api_key: str = "",
+    gemini_model: str = "gemini-3.5-flash-lite",
+    llm_callable: Optional[Callable[[str], str]] = None,
+    rng: Optional[random.Random] = None,
+    topic: Optional[str] = None,
+) -> Tuple[str, List[QuizQuestion], str]:
+    """Generate a brief concept `study_note` + `batch_size` aligned interview MCQs."""
+    recent = recent_questions or []
+    pairs = pick_topics_and_difficulties(skills, batch_size=batch_size, rng=rng, topic_override=topic)
+    prompt = _build_quiz_prompt(pairs, recent)
+
+    if llm_callable is not None:
+        try:
+            note, qs = _parse_quiz_batch(llm_callable(prompt), batch_size)
+            if qs:
+                return note, [shuffle_question_options(q, rng) for q in qs], "custom_llm"
+        except Exception as exc:
+            log_error(logger, "quiz_custom_llm", exc, warn_only=True)
+
+    if groq_api_key.strip():
+        try:
+            raw = _call_groq_quiz(groq_api_key, groq_model, prompt)
+            note, qs = _parse_quiz_batch(raw, batch_size)
+            if qs:
+                return note, [shuffle_question_options(q, rng) for q in qs], "groq"
+        except Exception as exc:
+            log_error(logger, "quiz_groq_generate", exc, warn_only=True)
+
+    if gemini_api_key.strip():
+        try:
+            raw = _call_gemini_quiz(gemini_api_key, gemini_model, prompt)
+            note, qs = _parse_quiz_batch(raw, batch_size)
+            if qs:
+                return note, [shuffle_question_options(q, rng) for q in qs], "gemini"
+        except Exception as exc:
+            log_error(logger, "quiz_gemini_generate", exc, warn_only=True)
+
+    note, qs = _fallback_questions(batch_size, recent, rng=rng, topic_override=topic)
+    return note, qs, "fallback_bank"
 
 
 def generate_quiz_questions(
@@ -313,37 +382,19 @@ def generate_quiz_questions(
     topic: Optional[str] = None,
 ) -> Tuple[List[QuizQuestion], str]:
     """Generate `batch_size` interview MCQs via Groq -> Gemini -> built-in fallback."""
-    recent = recent_questions or []
-    pairs = pick_topics_and_difficulties(skills, batch_size=batch_size, rng=rng, topic_override=topic)
-    prompt = _build_quiz_prompt(pairs, recent)
-
-    if llm_callable is not None:
-        try:
-            qs = _parse_quiz_batch(llm_callable(prompt), batch_size)
-            if qs:
-                return [shuffle_question_options(q, rng) for q in qs], "custom_llm"
-        except Exception as exc:
-            log_error(logger, "quiz_custom_llm", exc, warn_only=True)
-
-    if groq_api_key.strip():
-        try:
-            raw = _call_groq_quiz(groq_api_key, groq_model, prompt)
-            qs = _parse_quiz_batch(raw, batch_size)
-            if qs:
-                return [shuffle_question_options(q, rng) for q in qs], "groq"
-        except Exception as exc:
-            log_error(logger, "quiz_groq_generate", exc, warn_only=True)
-
-    if gemini_api_key.strip():
-        try:
-            raw = _call_gemini_quiz(gemini_api_key, gemini_model, prompt)
-            qs = _parse_quiz_batch(raw, batch_size)
-            if qs:
-                return [shuffle_question_options(q, rng) for q in qs], "gemini"
-        except Exception as exc:
-            log_error(logger, "quiz_gemini_generate", exc, warn_only=True)
-
-    return _fallback_questions(batch_size, recent, rng=rng, topic_override=topic), "fallback_bank"
+    _note, qs, mode = generate_quiz_batch(
+        skills=skills,
+        batch_size=batch_size,
+        recent_questions=recent_questions,
+        groq_api_key=groq_api_key,
+        groq_model=groq_model,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        llm_callable=llm_callable,
+        rng=rng,
+        topic=topic,
+    )
+    return qs, mode
 
 
 def parse_batch_times_ist(raw: str) -> List[Tuple[int, int]]:
@@ -380,6 +431,41 @@ def get_due_batch_keys(
             if not store.has_quiz_batch_sent(key):
                 due.append(key)
     return due
+
+
+def send_quiz_study_note(
+    bot_token: str,
+    chat_id: str,
+    study_note: str,
+    topic: Optional[str] = None,
+    batch_token: Optional[str] = None,
+) -> bool:
+    """Send a brief pre-quiz concept note with an inline 'Start 3-Question Test' button."""
+    clean = _normalize_study_note(study_note)
+    if not clean:
+        return False
+    header = f"📚 Quick Concept Note — {topic}" if topic else "📚 Quick Concept Note"
+    payload: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "text": f"{header}\n\n{clean}",
+    }
+    if batch_token:
+        payload["reply_markup"] = {
+            "inline_keyboard": [
+                [{"text": "📝 Start 3-Question Test", "callback_data": f"quiz:start:{batch_token}"}]
+            ]
+        }
+    resp = request_with_retry(
+        "POST",
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        max_attempts=2,
+        json=payload,
+        timeout=10,
+    )
+    if resp.status_code != 200:
+        logger.warning("op=quiz_send_study_note | status=%d | body=%s", resp.status_code, resp.text[:200])
+        return False
+    return bool(resp.json().get("ok", False))
 
 
 def send_quiz_poll(
@@ -489,7 +575,7 @@ def run_quiz_batch(
             log_error(logger, "quiz_load_topics", exc, warn_only=True)
 
     recent = store.get_recent_quiz_questions(limit=40)
-    questions, mode = generate_quiz_questions(
+    study_note, questions, mode = generate_quiz_batch(
         skills_pool,
         batch_size=batch_size,
         recent_questions=recent,
@@ -500,6 +586,47 @@ def run_quiz_batch(
         llm_callable=llm_callable,
         topic=clean_topic,
     )
+
+    batch_topic = clean_topic or (questions[0].topic if questions else None)
+
+    if deliver_live and bot_token and chat_id and study_note and hasattr(store, "save_pending_quiz_batch"):
+        batch_token = uuid.uuid4().hex[:12]
+        store.save_pending_quiz_batch(
+            batch_token,
+            {
+                "topic": batch_topic,
+                "source": source,
+                "batch_key": batch_key,
+                "questions": [q.model_dump() for q in questions],
+            },
+        )
+        note_sent = send_quiz_study_note(
+            bot_token,
+            chat_id,
+            study_note,
+            topic=batch_topic,
+            batch_token=batch_token,
+        )
+        if note_sent and batch_key:
+            store.record_quiz_question(
+                batch_key=batch_key,
+                topic=batch_topic or "General",
+                difficulty="note",
+                question_text=f"[Study Note] {batch_topic or 'General'}",
+                source=source,
+            )
+        return {
+            "status": "note_sent" if note_sent else "failed",
+            "source": source,
+            "batch_key": batch_key,
+            "batch_token": batch_token,
+            "topic": batch_topic,
+            "mode": mode,
+            "study_note": study_note,
+            "requested_count": len(questions),
+            "sent_count": 0,
+            "pending_count": len(questions) if note_sent else 0,
+        }
 
     sent_count = 0
     total = len(questions)
@@ -523,8 +650,8 @@ def run_quiz_batch(
     if deliver_live and sent_count > 0 and bot_token and chat_id:
         if source == "scheduled" and batch_key and "_" in batch_key:
             lbl = f"Scheduled quiz ({batch_key.split('_', 1)[1]} IST)"
-        elif clean_topic:
-            lbl = f"On-demand quiz ({clean_topic}) ready"
+        elif batch_topic:
+            lbl = f"On-demand quiz ({batch_topic}) ready"
         else:
             lbl = "On-demand quiz ready"
         send_quiz_footer(bot_token, chat_id, label=lbl)
@@ -533,8 +660,66 @@ def run_quiz_batch(
         "status": "sent" if sent_count > 0 else "failed",
         "source": source,
         "batch_key": batch_key,
-        "topic": clean_topic,
+        "topic": batch_topic,
         "mode": mode,
+        "study_note": study_note,
+        "requested_count": total,
+        "sent_count": sent_count,
+    }
+
+
+def deliver_pending_quiz_batch(
+    store: Any,
+    *,
+    token: str,
+    bot_token: str,
+    chat_id: str,
+    deliver_live: bool = True,
+) -> Dict[str, Any]:
+    """Deliver the 3 pending quiz polls after the user taps 'Start 3-Question Test'."""
+    pending = store.pop_pending_quiz_batch(token) if hasattr(store, "pop_pending_quiz_batch") else None
+    if not pending:
+        return {"status": "already_started", "sent_count": 0}
+
+    raw_qs = pending.get("questions") or []
+    questions = [normalize_quiz_question(QuizQuestion(**item)) for item in raw_qs]
+    batch_topic = pending.get("topic")
+    source = str(pending.get("source") or "on_demand")
+    batch_key = pending.get("batch_key")
+
+    sent_count = 0
+    total = len(questions)
+    for idx, q in enumerate(questions, start=1):
+        delivered = True
+        if deliver_live:
+            if not bot_token or not chat_id:
+                delivered = False
+            else:
+                delivered = send_quiz_poll(bot_token, chat_id, q, index=idx, total=total)
+        if delivered:
+            store.record_quiz_question(
+                batch_key=batch_key,
+                topic=q.topic,
+                difficulty=q.difficulty,
+                question_text=q.question,
+                source=source,
+            )
+            sent_count += 1
+
+    if deliver_live and sent_count > 0 and bot_token and chat_id:
+        if source == "scheduled" and batch_key and "_" in batch_key:
+            lbl = f"Scheduled quiz ({batch_key.split('_', 1)[1]} IST)"
+        elif batch_topic:
+            lbl = f"Quiz ({batch_topic}) complete"
+        else:
+            lbl = "Batch complete"
+        send_quiz_footer(bot_token, chat_id, label=lbl)
+
+    return {
+        "status": "sent" if sent_count > 0 else "failed",
+        "source": source,
+        "batch_key": batch_key,
+        "topic": batch_topic,
         "requested_count": total,
         "sent_count": sent_count,
     }
@@ -590,6 +775,17 @@ def handle_quiz_webhook_update(
         if not allowed_chat_id or from_chat != str(allowed_chat_id):
             return {"status": "ignored", "reason": "unauthorized_chat"}
         data = str(cq.get("data") or "")
+        if data.startswith("quiz:start:"):
+            token = data.split("quiz:start:", 1)[1].strip()
+            if deliver_live and bot_token and cq.get("id"):
+                _answer_callback_query(bot_token, str(cq["id"]), text="Starting your 3-question test...")
+            return deliver_pending_quiz_batch(
+                store,
+                token=token,
+                bot_token=bot_token,
+                chat_id=from_chat,
+                deliver_live=deliver_live,
+            )
         if data == "quiz:next":
             if deliver_live and bot_token and cq.get("id"):
                 _answer_callback_query(bot_token, str(cq["id"]))
