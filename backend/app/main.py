@@ -46,6 +46,7 @@ from app.services.gmail_service import fetch_hr_replies, send_approved_email, se
 from app.services.hr_research import HRContactResult, research_hr_contact
 from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from_linkedin_post
 from app.services.sheets_tracker import GoogleSheetsTracker
+from app.services.firecrawl_client import FirecrawlClient, FirecrawlQuotaExceeded, is_scrapable_url
 from app.services.hunter_client import HunterClient
 from app.services.snov_client import SnovClient
 from app.services.quiz_bot import (
@@ -434,6 +435,27 @@ def evaluate_job(job: JobOpportunityInput):
 @app.post("/api/jobs/intake", response_model=IntakeResponse)
 def intake_and_persist_job(job: JobOpportunityInput):
     """Shared pipeline: evaluate, deduplicate-skip, score, merge in SQLite, research HR, and sync to Sheets."""
+    profile = get_active_profile()
+    pre_eligibility = evaluate_eligibility(job, profile)
+    cross_key = compute_cross_portal_key(job.company, job.job_title)
+    existing = store.find_existing_job(pre_eligibility.fingerprint, cross_key)
+
+    firecrawl = _get_firecrawl_client()
+    if (
+        not existing
+        and firecrawl.is_configured
+        and len((job.job_description or "").strip()) < settings.firecrawl_min_jd_chars
+        and is_scrapable_url(job.source_url)
+    ):
+        try:
+            enriched_md = firecrawl.scrape_markdown(job.source_url)
+            if enriched_md and len(enriched_md) > len((job.job_description or "").strip()):
+                job = job.model_copy(update={"job_description": enriched_md[:6000]})
+        except FirecrawlQuotaExceeded as exc:
+            log_error(logger, "firecrawl_jd_enrich_quota", exc, warn_only=True)
+        except Exception as exc:
+            log_error(logger, "firecrawl_jd_enrich", exc, warn_only=True)
+
     if _is_non_english(f"{job.job_title} {job.job_description}"):
         translated_title, translated_desc = translate_job_to_english(
             job.job_title,
@@ -444,7 +466,6 @@ def intake_and_persist_job(job: JobOpportunityInput):
             groq_model=settings.groq_model,
         )
         job = job.model_copy(update={"job_title": translated_title, "job_description": translated_desc})
-    profile = get_active_profile()
     eligibility = evaluate_eligibility(job, profile)
     cross_key = compute_cross_portal_key(job.company, job.job_title)
     existing = store.find_existing_job(eligibility.fingerprint, cross_key)
@@ -507,6 +528,7 @@ def intake_and_persist_job(job: JobOpportunityInput):
                 store=store,
                 snov_client=_get_snov_client(),
                 hunter_client=_get_hunter_client(),
+                firecrawl_client=firecrawl,
                 use_snov=bool(scoring and scoring.match_score >= 8.0),
             )
             hr_record = _hr_to_record(hr_contact)
@@ -678,6 +700,15 @@ def _get_hunter_client() -> HunterClient:
     )
 
 
+def _get_firecrawl_client() -> FirecrawlClient:
+    return FirecrawlClient(
+        api_key=settings.firecrawl_api_key,
+        store=store,
+        monthly_limit=settings.firecrawl_monthly_limit,
+        daily_cap=settings.firecrawl_daily_cap,
+    )
+
+
 def _hr_to_record(hr: HRContactResult) -> Dict[str, Any]:
     return {
         "contact_id": hr.contact_id,
@@ -746,6 +777,7 @@ def find_hr_for_job(job_id: str, req: FindHRRequest | None = None):
         store=store,
         snov_client=_get_snov_client(),
         hunter_client=_get_hunter_client(),
+        firecrawl_client=_get_firecrawl_client(),
         company_domain=req.company_domain if req else "",
         use_snov=req.use_snov if req else True,
     )
@@ -818,6 +850,12 @@ def get_snov_usage() -> Dict[str, Any]:
 def get_hunter_usage() -> Dict[str, Any]:
     hunter = _get_hunter_client()
     return {"configured": hunter.is_configured, **hunter.remaining_quota()}
+
+
+@app.get("/api/firecrawl/usage")
+def get_firecrawl_usage() -> Dict[str, Any]:
+    fc = _get_firecrawl_client()
+    return {"configured": fc.is_configured, **fc.remaining_quota()}
 
 
 @app.get("/api/approvals")
@@ -1443,6 +1481,8 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
             jooble_api_key=settings.jooble_api_key,
             jooble_country=settings.jooble_country,
             watchlist=store.list_watchlist(only_enabled=True),
+            firecrawl_client=_get_firecrawl_client(),
+            firecrawl_limit=settings.firecrawl_discovery_limit_per_run,
         )
         report = run_discovery_cycle(sources, intake_and_persist_job, run_id=run_id)
         try:
