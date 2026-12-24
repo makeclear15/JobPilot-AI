@@ -144,6 +144,55 @@ def _send_telegram_html(
     return resp.status_code == 200 and resp.json().get("ok", False)
 
 
+def _today_ist_label() -> str:
+    ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    return ist_now.strftime("%d %b %Y")
+
+
+def send_mail_sent_telegram_alert(
+    bot_token: str,
+    chat_id: str,
+    company: str,
+    role: str,
+    ai_summary: str,
+    date_str: Optional[str] = None,
+) -> bool:
+    """Notify the user on JobPilot-AI Telegram bot immediately after auto-sending an email."""
+    if not bot_token or not chat_id:
+        return False
+    day_label = date_str or _today_ist_label()
+    text = (
+        f"📅 {_html.escape(day_label)}\n"
+        f"<b>Mail Sent</b>\n\n"
+        f"🏢 Company: {_html.escape(company)}\n"
+        f"💼 Role: {_html.escape(role)}\n"
+        f"📝 {_html.escape(ai_summary)}"
+    )
+    return _send_telegram_html(bot_token, chat_id, text)
+
+
+def send_hr_reply_telegram_alert(
+    bot_token: str,
+    chat_id: str,
+    company: str,
+    role: str,
+    ai_summary: str,
+    date_str: Optional[str] = None,
+) -> bool:
+    """Notify the user on JobPilot-AI Telegram bot when an HR reply is detected."""
+    if not bot_token or not chat_id:
+        return False
+    day_label = date_str or _today_ist_label()
+    text = (
+        f"📅 {_html.escape(day_label)}\n"
+        f"<b>Reply from the HR</b>\n\n"
+        f"🏢 Company: {_html.escape(company)}\n"
+        f"💼 Role: {_html.escape(role)}\n"
+        f"🤖 AI Summary: {_html.escape(ai_summary)}"
+    )
+    return _send_telegram_html(bot_token, chat_id, text)
+
+
 def send_matching_jobs_summary(
     jobs: List[Dict[str, Any]],
     bot_token: str = "",

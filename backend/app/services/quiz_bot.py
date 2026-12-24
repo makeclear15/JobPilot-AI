@@ -477,8 +477,9 @@ def send_quiz_poll(
 ) -> bool:
     """Send a native Telegram quiz poll (radio buttons, instant answer reveal + explanation)."""
     q = normalize_quiz_question(question)
-    header = f"[{index}/{total} • {q.topic} • {q.difficulty.title()}]\n"
-    full_q = _truncate(header + q.question, TELEGRAM_MAX_QUESTION_LEN)
+    header = f"[{index}/{total} • {q.topic} • {q.difficulty.title()}]"
+    body = _truncate(q.question, max(20, TELEGRAM_MAX_QUESTION_LEN - len(header) - 1))
+    full_q = f"{header}\n{body}"
     payload: Dict[str, Any] = {
         "chat_id": str(chat_id),
         "question": full_q,

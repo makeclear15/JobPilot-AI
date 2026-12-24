@@ -226,3 +226,94 @@ def send_approved_email(
     except Exception as exc:  # noqa: BLE001
         store.mark_email_send_failed(job_id, str(exc))
         return {"status": "send_failed", "reason": str(exc)}
+
+
+def _extract_plain_text_from_payload(payload: Dict[str, Any]) -> str:
+    """Recursively extract text/plain body from a Gmail message payload."""
+    if not isinstance(payload, dict):
+        return ""
+    mime_type = str(payload.get("mimeType") or "").lower()
+    body_data = (payload.get("body") or {}).get("data")
+    if mime_type == "text/plain" and body_data:
+        try:
+            return base64.urlsafe_b64decode(body_data).decode("utf-8", errors="ignore")
+        except Exception:
+            return ""
+    for part in payload.get("parts") or []:
+        text = _extract_plain_text_from_payload(part)
+        if text:
+            return text
+    return ""
+
+
+def fetch_hr_replies(
+    store: Any,
+    credentials_path: str = "",
+    max_results: int = 20,
+    gmail_service_obj: Any = None,
+) -> List[Dict[str, Any]]:
+    """Check Gmail inbox for unnotified replies from HRs we previously emailed."""
+    sent_rows = store.list_sent_hr_outreach(limit=100) if hasattr(store, "list_sent_hr_outreach") else []
+    if not sent_rows:
+        return []
+
+    by_email: Dict[str, Dict[str, Any]] = {}
+    for row in sent_rows:
+        addr = str(row.get("recipient") or "").strip().lower()
+        if addr and addr not in by_email:
+            by_email[addr] = row
+    if not by_email:
+        return []
+
+    service = gmail_service_obj
+    if service is None:
+        if not credentials_path:
+            return []
+        try:
+            service = load_gmail_service(credentials_path)
+        except Exception:
+            return []
+
+    try:
+        listing = (
+            service.users()
+            .messages()
+            .list(userId="me", q="in:inbox -from:me newer_than:7d", maxResults=max_results)
+            .execute()
+        )
+    except Exception:
+        return []
+
+    replies: List[Dict[str, Any]] = []
+    from email.utils import parseaddr
+
+    for item in listing.get("messages") or []:
+        msg_id = str(item.get("id") or "")
+        if not msg_id:
+            continue
+        if hasattr(store, "has_hr_reply_notified") and store.has_hr_reply_notified(msg_id):
+            continue
+        try:
+            full = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+        except Exception:
+            continue
+        payload = full.get("payload") or {}
+        headers = {str(h.get("name") or "").lower(): str(h.get("value") or "") for h in (payload.get("headers") or [])}
+        _, sender_email = parseaddr(headers.get("from", ""))
+        sender_norm = sender_email.strip().lower()
+        matched = by_email.get(sender_norm)
+        if not matched:
+            continue
+
+        body_text = _extract_plain_text_from_payload(payload) or str(full.get("snippet") or "")
+        replies.append(
+            {
+                "reply_message_id": msg_id,
+                "job_id": str(matched.get("job_id") or ""),
+                "hr_email": sender_norm,
+                "company": str(matched.get("company") or "Unknown Company"),
+                "role": str(matched.get("job_title") or "Unknown Role"),
+                "reply_text": body_text.strip(),
+            }
+        )
+    return replies

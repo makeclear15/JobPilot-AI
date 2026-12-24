@@ -52,6 +52,7 @@ def test_full_e2e_draft_telegram_edit_approve_dryrun_send(tmp_path, monkeypatch)
     monkeypatch.setattr("app.main.settings.hunter_api_key", "")
     monkeypatch.setattr("app.main.settings.snov_client_id", "")
     monkeypatch.setattr("app.main.settings.dry_run_emails", True)
+    monkeypatch.setattr("app.main.settings.auto_send_hr_emails", False)
     client = TestClient(app)
 
     job_payload = {
@@ -171,6 +172,7 @@ def test_edit_then_approve_and_send_uses_updated_content(tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.settings.hunter_api_key", "")
     monkeypatch.setattr("app.main.settings.snov_client_id", "")
     monkeypatch.setattr("app.main.settings.dry_run_emails", False)
+    monkeypatch.setattr("app.main.settings.auto_send_hr_emails", False)
     monkeypatch.setattr("app.main.settings.gmail_credentials_path", "gmail-oauth.json")
 
     sent_payloads = []

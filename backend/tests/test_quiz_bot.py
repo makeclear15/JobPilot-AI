@@ -177,6 +177,7 @@ def test_send_quiz_poll_payload():
         assert body["is_anonymous"] is False
         assert body["correct_option_id"] == 0
         assert body["explanation"] == "ng g s creates a service scaffold."
+        assert body["question"].startswith("[1/3 • Angular • Easy]\nWhat is Angular CLI")
 
 
 def test_handle_quiz_webhook_update_auth_and_commands():

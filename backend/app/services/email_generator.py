@@ -246,12 +246,30 @@ def _enforce_verified_cover_letter(cover_letter: str, profile: CandidateProfile)
     return f"{prose}\n\nSincerely,\n{profile.full_name}"
 
 
+def _outreach_guidance(outreach_mode: str, job: JobOpportunityInput, profile: CandidateProfile) -> str:
+    exp_years = int(profile.total_experience_years)
+    if outreach_mode == "dotnet_more_exp":
+        return (
+            f"OUTREACH CONTEXT: The '{job.job_title}' posting asks for more than {exp_years} years of experience. "
+            f"Acknowledge that politely and pitch the candidate as a strong {exp_years}+ year .NET developer looking for an opportunity, "
+            "highlighting verified .NET skills and enterprise projects, and ask to be considered for suitable or upcoming .NET openings.\n"
+        )
+    if outreach_mode == "other_role":
+        return (
+            f"OUTREACH CONTEXT: The posting '{job.job_title}' is for a different/non-.NET role, so pitch proactively for .NET vacancies: "
+            f"state clearly that the candidate has {exp_years}+ years of experience in .NET application development (C#, ASP.NET Core, SQL Server) "
+            "and enterprise projects (Acima Lease-to-Own Platform, Ward Logistics & Transport), and ask the HR to reach out if there is any .NET vacancy.\n"
+        )
+    return ""
+
+
 def _generate_with_gemini(
     job: JobOpportunityInput,
     scoring: ScoringResult,
     profile: CandidateProfile,
     api_key: str,
     model_name: str,
+    outreach_mode: str = "eligible",
 ) -> Optional[_GeminiEmailCoverLetterOutput]:
     try:
         from google import genai
@@ -259,6 +277,7 @@ def _generate_with_gemini(
         sanitized_jd = sanitize_job_description(job.job_description)
         facts = _build_verified_profile_facts(profile, scoring)
         job_ref_line = f"- Job Reference URL: {job.source_url.strip()}\n" if _has_job_reference_url(job.source_url) else ""
+        mode_guidance = _outreach_guidance(outreach_mode, job, profile)
         prompt = (
             "You are writing a concise, professional job application email and formal cover letter for a candidate.\n"
             "STRICT GROUNDING RULES:\n"
@@ -268,6 +287,7 @@ def _generate_with_gemini(
             "3. Format the email body into 3-4 clean paragraphs separated by blank lines (\\n\\n). "
             "Do NOT include any sign-off ('Best regards', 'Sincerely', candidate name, phone, email, LinkedIn, or portfolio) in the email body.\n"
             "4. Format the cover letter into 3-4 paragraphs separated by blank lines (\\n\\n), without a sign-off or candidate name at the end.\n\n"
+            f"{mode_guidance}"
             f"JOB DETAILS:\n"
             f"- Company: {job.company}\n"
             f"- Job Title: {job.job_title}\n"
@@ -303,6 +323,7 @@ def _build_deterministic_content(
     job: JobOpportunityInput,
     scoring: ScoringResult,
     profile: CandidateProfile,
+    outreach_mode: str = "eligible",
 ) -> tuple[str, str, str]:
     is_maui = "maui" in job.job_title.lower() or ".net maui" in job.job_description.lower()
     default_stack = (
@@ -324,18 +345,49 @@ def _build_deterministic_content(
             )
 
     exp_years = int(profile.total_experience_years)
-    subject = f"Application for {job.job_title} | {profile.full_name} ({exp_years} Yrs .NET | Immediate Joiner)"
+    if outreach_mode == "dotnet_more_exp":
+        subject = f"Interest in .NET Opportunities ({job.job_title}) | {profile.full_name} ({exp_years}+ Yrs .NET)"
+        intro = (
+            f"I came across the {job.job_title} opening at {job.company}. While the posting lists higher experience, "
+            f"I am actively looking for a .NET opportunity and bring {exp_years}+ years of hands-on experience as a "
+            f"{profile.designation} at {profile.previous_employer} ({profile.employment_period}) building enterprise "
+            f"Microsoft .NET applications."
+        )
+        closing_ask = (
+            "If you have a suitable .NET opening for my experience level or upcoming team requirements, "
+            "I would be grateful if you could consider my profile and reach out."
+        )
+    elif outreach_mode == "other_role":
+        subject = f"Inquiry for .NET Developer Opportunities | {profile.full_name} ({exp_years}+ Yrs .NET)"
+        intro = (
+            f"I noticed your hiring post for {job.job_title} at {job.company}. While my core background is in Microsoft .NET, "
+            f"I am reaching out in case you have any .NET vacancies. I have {exp_years}+ years of experience as a "
+            f"{profile.designation} at {profile.previous_employer} ({profile.employment_period}) developing enterprise .NET applications."
+        )
+        closing_ask = (
+            "If there is any current or upcoming .NET vacancy at your organization, please reach out to me. "
+            "I have attached my updated resume and cover letter for your reference."
+        )
+    else:
+        subject = f"Application for {job.job_title} | {profile.full_name} ({exp_years} Yrs .NET | Immediate Joiner)"
+        intro = (
+            f"I am writing to express my interest in the {job.job_title} position at {job.company}. "
+            f"I bring {exp_years} years of professional experience as a {profile.designation} "
+            f"at {profile.previous_employer} ({profile.employment_period}), where I worked on developing and maintaining "
+            f"enterprise-level applications using Microsoft .NET technologies."
+        )
+        closing_ask = (
+            "I have attached my updated resume and tailored cover letter for your consideration. I would appreciate "
+            "the opportunity to discuss my experience and explore how I could contribute to your development team."
+        )
+
     body = (
         f"Dear Hiring Team at {job.company},\n\n"
-        f"I am writing to express my interest in the {job.job_title} position at {job.company}. "
-        f"I bring {exp_years} years of professional experience as a {profile.designation} "
-        f"at {profile.previous_employer} ({profile.employment_period}), where I worked on developing and maintaining "
-        f"enterprise-level applications using Microsoft .NET technologies.\n\n"
+        f"{intro}\n\n"
         f"During my tenure, I contributed to enterprise projects including Acima Lease-to-Own Platform and "
         f"Ward Logistics & Transport, gaining hands-on experience in {matched}.\n\n"
         f"I am currently available for immediate joining with zero notice period.{foreign_note}\n\n"
-        f"I have attached my updated resume and tailored cover letter for your consideration. I would appreciate "
-        f"the opportunity to discuss my experience and explore how I could contribute to your development team.\n\n"
+        f"{closing_ask}\n\n"
         f"Thank you for your time and consideration. I look forward to hearing from you.\n\n"
         f"{_build_signature_block(job, profile)}"
     )
@@ -364,6 +416,7 @@ def generate_application_email(
     gemini_api_key: Optional[str] = None,
     gemini_model: str = "gemini-3.5-flash-lite",
     output_dir: Optional[Path] = None,
+    outreach_mode: str = "eligible",
 ) -> GeneratedEmailDraft:
     """Generate a personalized email + cover letter PDF using Gemini when configured, else deterministic template."""
     resume_version = "Dinesh_Palani_Resume.pdf"
@@ -371,7 +424,9 @@ def generate_application_email(
 
     gemini_result = None
     if effective_key and effective_key.strip():
-        gemini_result = _generate_with_gemini(job, scoring, profile, effective_key, gemini_model)
+        gemini_result = _generate_with_gemini(
+            job, scoring, profile, effective_key, gemini_model, outreach_mode=outreach_mode
+        )
 
     if gemini_result is not None:
         subject = gemini_result.subject.strip()
@@ -379,7 +434,9 @@ def generate_application_email(
         cover_letter = _enforce_verified_cover_letter(gemini_result.cover_letter, profile)
         generation_mode = "gemini"
     else:
-        subject, body, cover_letter = _build_deterministic_content(job, scoring, profile)
+        subject, body, cover_letter = _build_deterministic_content(
+            job, scoring, profile, outreach_mode=outreach_mode
+        )
         generation_mode = "deterministic"
 
     cover_letter_pdf_path = ""
@@ -406,3 +463,67 @@ def generate_application_email(
         cover_letter_pdf_path=cover_letter_pdf_path,
         generation_mode=generation_mode,
     )
+
+
+def summarize_job_one_line(
+    job: JobOpportunityInput,
+    api_key: str = "",
+    model_name: str = "gemini-3.5-flash-lite",
+) -> str:
+    """Generate a single-line AI summary of a job description (with deterministic fallback)."""
+    sanitized_jd = sanitize_job_description(job.job_description, max_chars=1500)
+    if api_key and api_key.strip() and sanitized_jd:
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=api_key.strip())
+            interaction = client.interactions.create(
+                model=model_name or "gemini-3.5-flash-lite",
+                input=(
+                    "Summarize this job posting in ONE short single line (max 140 chars, no newlines, no markdown).\n"
+                    f"Company: {job.company}\nRole: {job.job_title}\nDescription:\n{sanitized_jd}"
+                ),
+            )
+            line = " ".join((interaction.output_text or "").split()).strip()
+            if line:
+                return line[:140].rstrip()
+        except Exception:
+            pass
+
+    clean = " ".join((job.job_description or "").split()).strip()
+    if not clean:
+        return f"{job.job_title} opening at {job.company}."
+    return (clean[:137].rstrip() + "...") if len(clean) > 140 else clean
+
+
+def summarize_hr_reply(
+    company: str,
+    role: str,
+    reply_text: str,
+    api_key: str = "",
+    model_name: str = "gemini-3.5-flash-lite",
+) -> str:
+    """Generate a short AI summary of an HR reply email (with deterministic fallback)."""
+    clean_reply = " ".join((reply_text or "").split()).strip()
+    if api_key and api_key.strip() and clean_reply:
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=api_key.strip())
+            interaction = client.interactions.create(
+                model=model_name or "gemini-3.5-flash-lite",
+                input=(
+                    "Summarize this HR email reply in 1-2 short, clear sentences (max 220 chars, plain text). "
+                    "Highlight next steps, interview requests, or rejection.\n"
+                    f"Company: {company}\nRole: {role}\nReply:\n{clean_reply[:2000]}"
+                ),
+            )
+            summary = " ".join((interaction.output_text or "").split()).strip()
+            if summary:
+                return summary[:220].rstrip()
+        except Exception:
+            pass
+
+    if not clean_reply:
+        return "HR replied to your application email."
+    return (clean_reply[:217].rstrip() + "...") if len(clean_reply) > 220 else clean_reply

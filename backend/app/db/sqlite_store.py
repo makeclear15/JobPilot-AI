@@ -175,6 +175,14 @@ class SQLiteStore:
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS notified_hr_replies (
+                reply_message_id TEXT PRIMARY KEY,
+                job_id TEXT,
+                hr_email TEXT,
+                summary TEXT,
+                notified_at TEXT NOT NULL
+            );
             """
         )
         # Safe ALTER TABLE migrations for pre-existing databases
@@ -783,6 +791,102 @@ class SQLiteStore:
         self._conn.execute("DELETE FROM pending_quiz_batches WHERE token = ?", (token,))
         self._conn.commit()
         return json.loads(str(row["payload_json"]))
+
+    def check_hr_role_send_cooldown(
+        self,
+        hr_email: str,
+        role_title: str,
+        source_url: str,
+        cooldown_days: int = 5,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Enforce 5-day cooldown and distinct-URL rule per (hr_email, normalized role)."""
+        email_norm = (hr_email or "").strip().lower()
+        role_norm = " ".join((role_title or "").lower().split())
+        url_norm = (source_url or "").strip().lower()
+        if not email_norm:
+            return {"allowed": False, "reason": "Missing HR email."}
+
+        rows = self._conn.execute(
+            """
+            SELECT ea.sent_timestamp, jo.job_title, jo.source_url
+            FROM email_approvals ea
+            JOIN job_opportunities jo ON jo.job_id = ea.job_id
+            WHERE LOWER(ea.recipient) = ?
+              AND ea.gmail_message_id IS NOT NULL
+              AND ea.gmail_message_id != ''
+              AND ea.sent_timestamp IS NOT NULL
+            ORDER BY ea.sent_timestamp DESC
+            """,
+            (email_norm,),
+        ).fetchall()
+
+        now_dt = now_utc or datetime.now(timezone.utc)
+        for r in rows:
+            prev_role = " ".join(str(r["job_title"] or "").lower().split())
+            if prev_role != role_norm:
+                continue
+            prev_sent_raw = str(r["sent_timestamp"] or "")
+            try:
+                prev_dt = datetime.fromisoformat(prev_sent_raw.replace("Z", "+00:00"))
+                if prev_dt.tzinfo is None:
+                    prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                prev_dt = now_dt
+            days_since = (now_dt - prev_dt).total_seconds() / 86400.0
+            if days_since < cooldown_days:
+                return {
+                    "allowed": False,
+                    "reason": f"Cooldown active ({days_since:.1f}d < {cooldown_days}d) for {email_norm} / {role_title}",
+                }
+            prev_url = str(r["source_url"] or "").strip().lower()
+            if url_norm and prev_url and url_norm == prev_url:
+                return {
+                    "allowed": False,
+                    "reason": f"Same job posting URL already emailed for {email_norm} / {role_title}",
+                }
+        return {"allowed": True, "reason": "ok"}
+
+    def list_sent_hr_outreach(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Return recent sent emails joined with company and role for reply monitoring."""
+        rows = self._conn.execute(
+            """
+            SELECT ea.job_id, ea.recipient, ea.gmail_message_id, ea.sent_timestamp,
+                   jo.company, jo.job_title
+            FROM email_approvals ea
+            JOIN job_opportunities jo ON jo.job_id = ea.job_id
+            WHERE ea.gmail_message_id IS NOT NULL
+              AND ea.gmail_message_id != ''
+            ORDER BY ea.sent_timestamp DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_hr_reply_notified(self, reply_message_id: str) -> bool:
+        if not reply_message_id:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM notified_hr_replies WHERE reply_message_id = ? LIMIT 1",
+            (reply_message_id,),
+        ).fetchone()
+        return row is not None
+
+    def record_hr_reply_notified(self, reply_message_id: str, job_id: str, hr_email: str, summary: str) -> None:
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO notified_hr_replies (reply_message_id, job_id, hr_email, summary, notified_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (reply_message_id, job_id, hr_email, summary, _utc_now_iso()),
+        )
+        if job_id:
+            self._conn.execute(
+                "UPDATE application_tracking SET email_status = 'REPLIED', application_status = 'HR Replied' WHERE job_id = ?",
+                (job_id,),
+            )
+        self._conn.commit()
 
     _QUIZ_TOPIC_TABLES = {
         "custom": "custom_quiz_topics",
