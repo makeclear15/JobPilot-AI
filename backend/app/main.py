@@ -30,13 +30,19 @@ from app.services.approval_service import (
     handle_telegram_webhook_update,
     poll_telegram_callbacks_once,
     register_telegram_webhook,
+    send_hr_reply_telegram_alert,
+    send_mail_sent_telegram_alert,
 )
 from app.services.discovery_engine import DiscoveryRunReport, build_default_sources, run_discovery_cycle
 from app.services.eligibility_engine import _is_non_english, evaluate_eligibility
-from app.services.email_generator import generate_application_email
+from app.services.email_generator import (
+    generate_application_email,
+    summarize_hr_reply,
+    summarize_job_one_line,
+)
 from app.services.fingerprint import compute_cross_portal_key
 from app.services.gemini_matcher import evaluate_with_gemini_and_retry, translate_job_to_english
-from app.services.gmail_service import send_approved_email
+from app.services.gmail_service import fetch_hr_replies, send_approved_email, send_gmail_message
 from app.services.hr_research import HRContactResult, research_hr_contact
 from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from_linkedin_post
 from app.services.sheets_tracker import GoogleSheetsTracker
@@ -491,9 +497,10 @@ def intake_and_persist_job(job: JobOpportunityInput):
     hr_contact = None
     if storage_res["action"] == "inserted":
         sheets_res = sheets_tracker.upsert_job_opportunity(record)
-        if eligibility.decision != EligibilityDecision.REJECT and (
-            (scoring and scoring.proceed_to_hr_research) or "@" in job.job_description
-        ):
+        if (
+            eligibility.decision != EligibilityDecision.REJECT
+            and (scoring and scoring.proceed_to_hr_research)
+        ) or "@" in job.job_description:
             hr_contact = research_hr_contact(
                 storage_res["job_id"],
                 job,
@@ -505,6 +512,17 @@ def intake_and_persist_job(job: JobOpportunityInput):
             hr_record = _hr_to_record(hr_contact)
             store.save_hr_contact(hr_record)
             sheets_tracker.upsert_hr_contact(hr_record)
+            if hr_contact.hr_email and settings.auto_send_hr_emails:
+                try:
+                    _auto_draft_and_send_for_hr(
+                        job_id=storage_res["job_id"],
+                        job=job,
+                        eligibility=eligibility,
+                        scoring=scoring,
+                        hr_email=hr_contact.hr_email,
+                    )
+                except Exception as exc:
+                    log_error(logger, "auto_hr_send", exc, warn_only=True)
 
     return IntakeResponse(
         job_id=storage_res["job_id"],
@@ -516,6 +534,129 @@ def intake_and_persist_job(job: JobOpportunityInput):
         hr_contact=hr_contact,
         sheets_sync=sheets_res,
     )
+
+
+def _determine_outreach_mode(eligibility: EligibilityResult, job: JobOpportunityInput) -> str:
+    if eligibility.decision != EligibilityDecision.REJECT:
+        return "eligible"
+    reasons_text = " ".join(eligibility.reasons).lower()
+    text = f"{job.job_title} {job.job_description}".lower()
+    if "experience" in reasons_text or (".net" in text or "c#" in text or "asp.net" in text):
+        return "dotnet_more_exp"
+    return "other_role"
+
+
+def _auto_draft_and_send_for_hr(
+    job_id: str,
+    job: JobOpportunityInput,
+    eligibility: EligibilityResult,
+    scoring: Optional[ScoringResult],
+    hr_email: str,
+) -> Dict[str, Any]:
+    """Draft, auto-approve, and send an email when an HR contact is found, respecting 5-day cooldown."""
+    cooldown = store.check_hr_role_send_cooldown(
+        hr_email=hr_email,
+        role_title=job.job_title,
+        source_url=job.source_url,
+        cooldown_days=5,
+    )
+    if not cooldown.get("allowed"):
+        logger.info("op=auto_hr_send_skipped | job_id=%s | reason=%s", job_id, cooldown.get("reason"))
+        return {"status": "skipped", "reason": cooldown.get("reason")}
+
+    profile = get_active_profile()
+    effective_scoring = scoring or score_job_against_profile(job, profile)
+    outreach_mode = _determine_outreach_mode(eligibility, job)
+
+    with _get_job_lock(job_id):
+        draft = _call_with_supported_kwargs(
+            generate_application_email,
+            job_id,
+            job,
+            effective_scoring,
+            hr_email,
+            profile,
+            gemini_api_key=settings.gemini_api_key,
+            gemini_model=settings.gemini_model,
+            outreach_mode=outreach_mode,
+        )
+        expiry = build_approval_expiry_iso(settings.approval_expiry_hours)
+        attachment_path = settings.resume_pdf_path or draft.recommended_resume_version
+        cover_letter_text = getattr(draft, "cover_letter", "") or ""
+        cover_letter_path = getattr(draft, "cover_letter_pdf_path", "") or ""
+        store.save_email_draft(
+            job_id=job_id,
+            recipient=draft.recipient,
+            subject=draft.subject,
+            body=draft.body,
+            attachment_version=attachment_path,
+            approval_expiry=expiry,
+            cover_letter_text=cover_letter_text,
+            cover_letter_path=cover_letter_path,
+        )
+        store.approve_email(job_id)
+        attachments = [p for p in [attachment_path, cover_letter_path] if p]
+        send_res = _call_with_supported_kwargs(
+            send_approved_email,
+            store,
+            job_id,
+            dry_run=settings.dry_run_emails,
+            credentials_path=settings.gmail_credentials_path,
+            attachment_paths=attachments or None,
+        )
+        _sync_approval_to_sheets(job_id)
+        if send_res.get("status") in ("sent", "dry_run_sent"):
+            _sync_application_tracking(job_id, "SENT", "Applied")
+            one_line_summary = summarize_job_one_line(
+                job,
+                api_key=settings.gemini_api_key,
+                model_name=settings.gemini_model,
+            )
+            if settings.telegram_bot_token and settings.telegram_chat_id and "pytest" not in sys.modules:
+                send_mail_sent_telegram_alert(
+                    settings.telegram_bot_token,
+                    settings.telegram_chat_id,
+                    company=job.company,
+                    role=job.job_title,
+                    ai_summary=one_line_summary,
+                )
+        return send_res
+
+
+def _check_and_notify_hr_replies(gmail_service_obj: Any = None) -> List[Dict[str, Any]]:
+    """Poll Gmail inbox for new HR replies, summarize with AI, and notify on Telegram."""
+    replies = fetch_hr_replies(
+        store,
+        credentials_path=settings.gmail_credentials_path,
+        gmail_service_obj=gmail_service_obj,
+    )
+    notified: List[Dict[str, Any]] = []
+    for rep in replies:
+        summary = summarize_hr_reply(
+            company=rep["company"],
+            role=rep["role"],
+            reply_text=rep["reply_text"],
+            api_key=settings.gemini_api_key,
+            model_name=settings.gemini_model,
+        )
+        if settings.telegram_bot_token and settings.telegram_chat_id and "pytest" not in sys.modules:
+            send_hr_reply_telegram_alert(
+                settings.telegram_bot_token,
+                settings.telegram_chat_id,
+                company=rep["company"],
+                role=rep["role"],
+                ai_summary=summary,
+            )
+        store.record_hr_reply_notified(
+            reply_message_id=rep["reply_message_id"],
+            job_id=rep["job_id"],
+            hr_email=rep["hr_email"],
+            summary=summary,
+        )
+        if rep["job_id"]:
+            _sync_application_tracking(rep["job_id"], "REPLIED", "HR Replied")
+        notified.append({**rep, "ai_summary": summary})
+    return notified
 
 
 def _get_snov_client() -> SnovClient:
@@ -1257,6 +1398,29 @@ def get_discovery_status() -> Dict[str, Any]:
     return _automation_status
 
 
+@app.post("/api/gmail/check-replies")
+def check_gmail_hr_replies():
+    """Manually trigger Gmail HR reply monitoring and Telegram notifications."""
+    notified = _check_and_notify_hr_replies()
+    return {"checked": True, "new_replies": len(notified), "replies": notified}
+
+
+@app.post("/api/gmail/test-send")
+def send_test_email():
+    """Send a test email to the configured test recipient (defaults to dinesh15831@gmail.com)."""
+    recipient = (settings.test_email_recipient or "dinesh15831@gmail.com").strip()
+    subject = "JobPilot AI — Email Delivery Test"
+    body = (
+        "Hi Dinesh,\n\n"
+        "This is a test email from JobPilot AI confirming Gmail sending is working.\n\n"
+        "Regards,\nJobPilot AI"
+    )
+    if settings.dry_run_emails or not settings.gmail_credentials_path:
+        return {"status": "dry_run_sent", "recipient": recipient, "subject": subject}
+    msg_id = send_gmail_message(settings.gmail_credentials_path, recipient, subject, body)
+    return {"status": "sent", "recipient": recipient, "gmail_message_id": msg_id}
+
+
 @app.post("/api/discovery/run", response_model=DiscoveryRunReport)
 def trigger_discovery_run(use_mock_feeds: bool = False):
     """Run one rolling 24h multi-source discovery cycle (scheduled every 4 hours)."""
@@ -1281,6 +1445,10 @@ def trigger_discovery_run(use_mock_feeds: bool = False):
             watchlist=store.list_watchlist(only_enabled=True),
         )
         report = run_discovery_cycle(sources, intake_and_persist_job, run_id=run_id)
+        try:
+            _check_and_notify_hr_replies()
+        except Exception as exc:
+            log_error(logger, "hr_reply_monitor", exc, warn_only=True)
     finally:
         _automation_status["is_running"] = False
         _automation_status["started_at"] = None

@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     score_threshold: float = 6.0
     approval_expiry_hours: int = 24
     dry_run_emails: bool = False
+    auto_send_hr_emails: bool = True
+    test_email_recipient: str = "dinesh15831@gmail.com"
 
     adzuna_app_id: str = ""
     adzuna_app_key: str = ""
