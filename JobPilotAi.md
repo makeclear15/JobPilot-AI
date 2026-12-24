@@ -130,7 +130,8 @@ JobPilot-AI/
     │       ├── eligibility_engine.py     # Pre-AI deterministic filter + non-English detector
     │       ├── scoring_engine.py         # Prompt-injection sanitizer + deterministic weighted scorer
     │       ├── gemini_matcher.py         # Gemini + Groq structured JSON scoring & translation
-    │       ├── hr_research.py            # JD email extraction, domain inference, Hunter/Snov enrichment
+    │       ├── hr_research.py            # JD email extraction, domain inference, Firecrawl/Hunter/Snov enrichment
+    │       ├── firecrawl_client.py       # Firecrawl Cloud v2 client with daily/monthly caps & URL guards
     │       ├── hunter_client.py          # Hunter.io API client with daily/monthly quota caps
     │       ├── snov_client.py            # Snov.io OAuth + domain search with daily/monthly quota caps
     │       ├── email_generator.py        # Email & Cover Letter generation (Gemini + deterministic) + PDF
@@ -165,7 +166,7 @@ JobPilot-AI/
    - `build_default_sources()` constructs:
      - **Live free APIs**: `RemotiveJobSource`, `ArbeitnowJobSource`, `JobicyJobSource`.
      - **Gmail Job Alerts**: `GmailJobAlertSource` (`parse_job_alert_email()` parses LinkedIn/Indeed alert emails).
-     - **Keyed APIs** (when env keys present): `AdzunaIndiaJobSource`, `JoobleJobSource`.
+     - **Keyed APIs** (when env keys present): `AdzunaIndiaJobSource`, `JoobleJobSource`, `FirecrawlJobSource` (`instant` web search for recent `.NET`/`C#` ATS & career postings).
      - **Company Watchlist**: `PublicATSJobSource` for enabled companies in `company_watchlist` (Greenhouse/Lever boards).
    - `run_discovery_cycle()` fetches from each source, catches per-source failures into `inaccessible_sources`, passes each job into `intake_and_persist_job()`, and returns `DiscoveryRunReport`.
    - `trigger_discovery_run()` (`POST /api/discovery/run`) sets `_automation_status["is_running"] = True`, sends Telegram `"Automation Started"` / `"Automation Stopped"` pings, logs the run to `automation_logs` + Google Sheets, sends the `"Run & Daily Report"` summary, and triggers `send_matching_jobs_summary()` for new matches above `SCORE_THRESHOLD`.
@@ -175,7 +176,8 @@ JobPilot-AI/
 
 ### 5.3 Shared Job-Processing Engine (`intake_and_persist_job` in `main.py`)
 Every discovered or manually submitted job flows through one shared pipeline:
-1. **Language Check & Translation**: `_is_non_english()` detects non-English text; `translate_job_to_english()` translates title & description via Gemini/Groq before eligibility.
+1. **Full-JD Enrichment (`firecrawl_client.py`)**: Before eligibility/scoring, if a non-duplicate job has a short JD (`< firecrawl_min_jd_chars`) and a public scrapable URL (never LinkedIn/Gmail/auth portals), scrapes clean Markdown within `firecrawl_daily_cap`/`firecrawl_monthly_limit`.
+2. **Language Check & Translation**: `_is_non_english()` detects non-English text; `translate_job_to_english()` translates title & description via Gemini/Groq before eligibility.
 2. **Deterministic Eligibility (`eligibility_engine.py`)**:
    - `evaluate_eligibility(job, profile)` runs **before AI** (AI cannot override a `REJECT`):
      - Rejects closed jobs or postings older than 24h (when `posted_at` is provided).
@@ -191,7 +193,7 @@ Every discovered or manually submitted job flows through one shared pipeline:
    - Sets `proceed_to_hr_research = match_score > threshold` (`6.0`).
 5. **HR Contact Research (`hr_research.py`, `hunter_client.py`, `snov_client.py`)**:
    - `research_hr_contact()` extracts emails from the JD, filtering out `DEFAULT_PROFILE.email` and non-HR prefixes/domains (`noreply@`, `support@`, `@linkedin.com`, etc.) via `_is_valid_hr_email()`.
-   - If none found in JD, infers domain (`infer_company_domain()`) and queries `HunterClient` or `SnovClient` (Snov gated to `match_score >= 8.0`), enforcing daily & monthly caps logged in `api_usage_log`.
+   - If none found in JD, infers domain (`infer_company_domain()`), checks `/careers` and `/contact` via `FirecrawlClient` (when `use_snov=True`), and otherwise queries `HunterClient` or `SnovClient` (Snov gated to `match_score >= 8.0`), enforcing daily & monthly caps logged in `api_usage_log` (usage endpoints: `/api/firecrawl/usage`, `/api/hunter/usage`, `/api/snov/usage`).
 
 ### 5.4 Email Generation, Approval Gate & Gmail Send
 1. **Drafting (`email_generator.py`)**:

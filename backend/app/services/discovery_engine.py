@@ -75,6 +75,8 @@ def build_default_sources(
     jooble_api_key: str = "",
     jooble_country: str = "in",
     watchlist: Optional[List[Dict[str, Any]]] = None,
+    firecrawl_client: Optional[Any] = None,
+    firecrawl_limit: int = 5,
 ) -> List[DiscoverySource]:
     """Build prioritized company career sources + portal/live connectors."""
     now = datetime.now(timezone.utc)
@@ -131,6 +133,7 @@ def build_default_sources(
     from app.services.live_sources import (
         AdzunaIndiaJobSource,
         ArbeitnowJobSource,
+        FirecrawlJobSource,
         GmailJobAlertSource,
         JobicyJobSource,
         JoobleJobSource,
@@ -138,7 +141,7 @@ def build_default_sources(
         RemotiveJobSource,
     )
 
-    return [
+    sources: List[DiscoverySource] = [
         AdzunaIndiaJobSource(app_id=adzuna_app_id, app_key=adzuna_app_key, priority=1),
         JoobleJobSource(api_key=jooble_api_key, country=jooble_country, priority=1),
         GmailJobAlertSource(credentials_path=gmail_credentials_path, priority=1),
@@ -146,19 +149,26 @@ def build_default_sources(
         RemotiveJobSource(search="dotnet", priority=2),
         ArbeitnowJobSource(priority=2),
         JobicyJobSource(tag="dotnet", priority=2),
-        RestrictedPortalPlaceholder(
-            "Naukri Direct Scrape",
-            "Use Gmail Job Alerts above instead of direct portal scraping.",
-        ),
-        RestrictedPortalPlaceholder(
-            "Indeed Direct Scrape",
-            "Use Gmail Job Alerts above instead of direct portal scraping.",
-        ),
-        RestrictedPortalPlaceholder(
-            "LinkedIn Direct Scrape",
-            "Use Manual LinkedIn Intake or Gmail Job Alerts instead of direct scraping.",
-        ),
     ]
+    if firecrawl_client is not None and getattr(firecrawl_client, "is_configured", False):
+        sources.append(FirecrawlJobSource(firecrawl_client=firecrawl_client, limit=firecrawl_limit, priority=2))
+    sources.extend(
+        [
+            RestrictedPortalPlaceholder(
+                "Naukri Direct Scrape",
+                "Use Gmail Job Alerts above instead of direct portal scraping.",
+            ),
+            RestrictedPortalPlaceholder(
+                "Indeed Direct Scrape",
+                "Use Gmail Job Alerts above instead of direct portal scraping.",
+            ),
+            RestrictedPortalPlaceholder(
+                "LinkedIn Direct Scrape",
+                "Use Manual LinkedIn Intake or Gmail Job Alerts instead of direct scraping.",
+            ),
+        ]
+    )
+    return sources
 
 
 class DiscoveryRunReport(BaseModel):

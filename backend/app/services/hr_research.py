@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from app.db.sqlite_store import SQLiteStore
 from app.models.job import JobOpportunityInput
 from app.models.profile import DEFAULT_PROFILE
+from app.services.firecrawl_client import FirecrawlClient, FirecrawlQuotaExceeded
 from app.services.hunter_client import HunterClient, HunterQuotaExceeded
 from app.services.snov_client import SnovClient, SnovQuotaExceeded
 
@@ -111,6 +112,7 @@ def research_hr_contact(
     store: Optional[SQLiteStore] = None,
     snov_client: Optional[SnovClient] = None,
     hunter_client: Optional[HunterClient] = None,
+    firecrawl_client: Optional[FirecrawlClient] = None,
     company_domain: str = "",
     use_snov: bool = False,
 ) -> HRContactResult:
@@ -177,6 +179,38 @@ def research_hr_contact(
                 can_enter_approval_queue=True,
                 fallback_application_url=job.source_url,
             )
+
+    # Step 2.5: Firecrawl company careers/contact page scrape (saves Snov/Hunter credits)
+    if use_snov and firecrawl_client is not None and firecrawl_client.is_configured and domain:
+        for path in ("/careers", "/contact"):
+            page_url = f"https://{domain}{path}"
+            try:
+                md = firecrawl_client.scrape_markdown(page_url)
+            except FirecrawlQuotaExceeded:
+                break
+            except Exception:
+                continue
+            if not md:
+                continue
+            for match in _EMAIL_RE.findall(md):
+                if _is_valid_hr_email(match):
+                    return HRContactResult(
+                        contact_id=contact_id,
+                        job_id=job_id,
+                        company=job.company,
+                        company_website=website,
+                        company_domain=domain,
+                        recruiter_name=recruiter_name or "Talent Acquisition Team",
+                        hr_designation="Talent Acquisition / Careers",
+                        hr_email=match,
+                        contact_source="Firecrawl Careers Scrape",
+                        verification_status=ContactVerificationStatus.PARTIALLY_VERIFIED,
+                        contact_confidence=0.8,
+                        evidence_url=page_url,
+                        research_date=now_iso,
+                        can_enter_approval_queue=True,
+                        fallback_application_url=job.source_url,
+                    )
 
     # Step 3: Snov.io Domain Search (strictly gated by use_snov + known domain + free quota)
     if use_snov and snov_client is not None and snov_client.is_configured and domain:

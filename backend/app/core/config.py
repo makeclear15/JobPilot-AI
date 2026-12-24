@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     hunter_api_key: str = ""
     hunter_monthly_limit: int = 25
     hunter_daily_cap: int = 3
+    firecrawl_api_key: str = ""
+    firecrawl_monthly_limit: int = 800
+    firecrawl_daily_cap: int = 25
+    firecrawl_min_jd_chars: int = 400
+    firecrawl_discovery_limit_per_run: int = 5
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

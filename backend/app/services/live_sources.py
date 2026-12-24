@@ -569,3 +569,68 @@ class PublicATSJobSource(DiscoverySource):
                 continue
 
         return SourceFetchResult(source_name=self.name, status="ok", jobs=results)
+
+
+class FirecrawlJobSource(DiscoverySource):
+    """Targeted Firecrawl Cloud instant search for recent .NET/C# roles on ATS & career pages."""
+
+    DEFAULT_QUERY = (
+        '(".NET Developer" OR "C# Developer" OR "ASP.NET Core") '
+        "(India OR Remote) (site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR inurl:careers)"
+    )
+
+    def __init__(
+        self,
+        firecrawl_client: Optional[Any] = None,
+        query: str = "",
+        limit: int = 5,
+        priority: int = 2,
+    ) -> None:
+        self.name = "Firecrawl Web Discovery"
+        self.firecrawl_client = firecrawl_client
+        self.query = (query or self.DEFAULT_QUERY).strip()
+        self.limit = limit
+        self.priority = priority
+
+    def fetch_recent_jobs(self, since: datetime) -> SourceFetchResult:
+        if not self.firecrawl_client or not self.firecrawl_client.is_configured:
+            return SourceFetchResult(
+                source_name=self.name,
+                status="inaccessible",
+                error_detail="Firecrawl API key not configured.",
+            )
+        try:
+            items = self.firecrawl_client.search_jobs(
+                self.query,
+                limit=self.limit,
+                tbs="qdr:d",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                source_name=self.name,
+                status="inaccessible",
+                error_detail=str(exc),
+            )
+
+        jobs: List[JobOpportunityInput] = []
+        seen_urls = set()
+        for item in items:
+            url = (item.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            title = _strip_html(item.get("title") or ".NET Developer")[:160]
+            desc = _strip_html(item.get("description") or item.get("snippet") or title)
+            host = url.split("/")[2].lower().lstrip("www.") if "://" in url else "Company"
+            company = host.split(".")[0].capitalize() if host else "Company"
+            jobs.append(
+                JobOpportunityInput(
+                    company=company,
+                    job_title=title,
+                    job_description=desc or title,
+                    job_location="India / Remote",
+                    job_source=self.name,
+                    source_url=url,
+                )
+            )
+        return SourceFetchResult(source_name=self.name, status="ok", jobs=jobs)
