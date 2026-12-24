@@ -201,30 +201,30 @@ def pick_topics_and_difficulties(
 
 def _build_quiz_prompt(
     pairs: List[Tuple[str, str]],
-    recent_questions: List[str],
+    recent_questions: Optional[List[str]] = None,
 ) -> str:
+    """Build an interview-question-pattern MCQ prompt (repeats allowed)."""
+    _ = recent_questions  # Repeated high-frequency interview questions are intentionally allowed.
     topics_block = "\n".join(
         f"- Question {i + 1}: topic=\"{topic}\", difficulty=\"{diff}\""
         for i, (topic, diff) in enumerate(pairs)
     )
-    avoid_block = ""
-    if recent_questions:
-        bullets = "\n".join(f"  - {q[:120]}" for q in recent_questions[:30])
-        avoid_block = f"\nDo NOT repeat or closely paraphrase these recently asked questions:\n{bullets}\n"
 
     return (
-        "Generate technical software engineering interview MCQs for a candidate with 2-4 years of experience.\n"
-        "Create EXACTLY one question for each slot below:\n"
-        f"{topics_block}\n"
-        f"{avoid_block}\n"
+        "Generate real-world technical interview questions in MCQ format for a software engineer with 2-4 years of experience.\n"
+        "Use a genuine interviewer question pattern: high-frequency interview questions, practical scenario/debugging questions, "
+        "architecture or trade-off questions ('Why use X over Y?', 'What happens when...?'), and core concept checks commonly asked in live interviews.\n"
+        "Repeating classic or high-frequency interview questions from earlier sessions is completely fine.\n"
+        "Create EXACTLY one interview question for each slot below:\n"
+        f"{topics_block}\n\n"
         "Strict rules:\n"
         "1. Return ONLY valid JSON with key \"questions\" containing an array of objects.\n"
         "2. Each object must have: topic (string), difficulty (easy|medium|hard), "
-        "question (string, SHORT 1-line question: ideally <= 80 chars, STRICT MAX 100 chars so it fits cleanly on one line), "
+        "question (string, SHORT 1-line interview question: ideally <= 80 chars, STRICT MAX 100 chars so it fits cleanly on one line), "
         "options (array of EXACTLY 4 distinct strings, each MAX 90 chars), "
         "correct_option_id (integer 0, 1, 2, or 3), explanation (string, MAX 180 chars).\n"
-        "3. Exactly 1 option is correct and 3 are realistic wrong distractors.\n"
-        "4. Focus on practical interview knowledge (no trivia or trick wording).\n"
+        "3. Exactly 1 option is the best interview answer and 3 are realistic wrong distractors.\n"
+        "4. Focus on practical interview patterns (no obscure trivia or trick wording).\n"
         "5. Keep every question super concise and easy to scan on mobile (no multi-sentence preambles).\n"
     )
 
@@ -284,24 +284,19 @@ def _parse_quiz_batch(raw_text: str, expected_count: int) -> List[QuizQuestion]:
 
 def _fallback_questions(
     count: int,
-    recent_questions: List[str],
+    recent_questions: Optional[List[str]] = None,
     rng: Optional[random.Random] = None,
     topic_override: Optional[str] = None,
 ) -> List[QuizQuestion]:
+    _ = recent_questions  # Repeated interview questions are allowed.
     r = rng or random
-    recent_lower = {" ".join(q.lower().split()) for q in recent_questions}
     forced = (topic_override or "").strip().lower()
     base_pool = list(_FALLBACK_BANK)
     if forced:
         matched = [item for item in base_pool if forced in item["topic"].lower() or forced in item["question"].lower()]
         if matched:
             base_pool = matched + [item for item in base_pool if item not in matched]
-    fresh = [
-        item for item in base_pool
-        if " ".join(item["question"].lower().split()) not in recent_lower
-    ]
-    pool = fresh if len(fresh) >= count else base_pool
-    chosen = r.sample(pool, min(count, len(pool)))
+    chosen = r.sample(base_pool, min(count, len(base_pool)))
     return [shuffle_question_options(normalize_quiz_question(QuizQuestion(**item)), r) for item in chosen]
 
 
