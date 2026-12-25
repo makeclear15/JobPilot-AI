@@ -471,3 +471,185 @@ def test_study_note_sent_before_quiz_polls_and_in_fallback():
     assert res_fb["mode"] == "fallback_bank"
     assert res_fb["study_note"].startswith("• ")
     store.close()
+
+
+def test_quiz_prompt_enforces_single_concept_plain_language():
+    from app.services.quiz_bot import _build_quiz_prompt
+
+    prompt = _build_quiz_prompt(
+        [("REST APIs", "easy"), ("REST APIs", "medium"), ("REST APIs", "hard")],
+        recent_questions=[],
+    )
+    assert "ONLY ONE single specific concept" in prompt
+    assert "What is it?:" in prompt
+    assert "Why is it used?:" in prompt
+    assert "Simple example:" in prompt
+    assert "Remember:" in prompt
+    assert "simple, human-readable" in prompt
+    assert "ALL based strictly on that SAME single concept" in prompt
+    assert "do NOT mix multiple concepts" in prompt
+
+
+def test_quiz_roadmap_helpers_and_store_progress():
+    from app.services.quiz_roadmap import (
+        get_next_step_index,
+        get_roadmap_steps,
+        get_step_context,
+        get_step_index_by_id,
+    )
+
+    steps = get_roadmap_steps("C#")
+    assert len(steps) >= 15
+    assert steps[0].step_id == "cs-01"
+    assert "C#" in steps[0].concept
+    assert "Framework" in steps[1].concept
+
+    assert get_step_index_by_id("cs-02", "C#") == 1
+    assert get_step_index_by_id("missing", "C#") is None
+
+    ctx = get_step_context(1, "C#")
+    assert ctx["previous"].step_id == "cs-01"
+    assert ctx["current"].step_id == "cs-02"
+    assert ctx["next"].step_id == "cs-03"
+    assert get_next_step_index(len(steps) - 1, "C#") == 0
+
+    store = SQLiteStore(":memory:")
+    init_state = store.get_quiz_roadmap_state("C#")
+    assert init_state["current_step_index"] == 0
+    assert init_state["mode"] == "roadmap"
+
+    updated = store.set_quiz_roadmap_state("C#", current_step_index=3, mode="random")
+    assert updated["current_step_index"] == 3
+    assert updated["mode"] == "random"
+    assert store.get_quiz_roadmap_state("C#")["current_step_index"] == 3
+    store.close()
+
+
+def test_roadmap_flow_explain_more_repeat_and_next_step():
+    store = SQLiteStore(":memory:")
+    captured_prompts: list[str] = []
+
+    def _fake_llm(prompt: str) -> str:
+        captured_prompts.append(prompt)
+        if "Simple analogy" in prompt:
+            return "• Simple analogy: C# is the language you speak; .NET is the kitchen that cooks it.\n• Remember: Use .NET 8+ for all new apps."
+        return json.dumps(
+            {
+                "study_note": "• Concept: What is C# & .NET?\n• What is it?: C# is the language and .NET is the platform.",
+                "questions": [
+                    {
+                        "topic": "C#",
+                        "difficulty": "easy",
+                        "question": "What role does .NET play compared to C#?",
+                        "options": ["Runtime and base libraries", "Only a CSS framework", "A SQL database", "A browser engine"],
+                        "correct_option_id": 0,
+                        "explanation": ".NET provides the runtime (CLR) and base class libraries.",
+                    },
+                    {
+                        "topic": "C#",
+                        "difficulty": "medium",
+                        "question": "Which modern .NET version is cross-platform?",
+                        "options": [".NET 8", ".NET Framework 4.8", "VB6", "Classic ASP"],
+                        "correct_option_id": 0,
+                        "explanation": ".NET Core / .NET 8+ runs on Windows, Linux, and macOS.",
+                    },
+                    {
+                        "topic": "C#",
+                        "difficulty": "hard",
+                        "question": "Where is C# most commonly used today?",
+                        "options": ["Web APIs, cloud & desktop apps", "Only iOS SwiftUI", "BIOS firmware", "CSS styling"],
+                        "correct_option_id": 0,
+                        "explanation": "C# powers ASP.NET Core APIs, cloud services, and desktop/mobile apps.",
+                    },
+                ],
+            }
+        )
+
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {"ok": True}
+
+    with patch("app.services.quiz_bot.request_with_retry", return_value=mock_resp) as mock_http:
+        # 1. Initial batch -> Step 1 (cs-01) with Start + Explain More buttons
+        res1 = run_quiz_batch(
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            chat_id="12345",
+            batch_size=3,
+            source="on_demand",
+            deliver_live=True,
+            llm_callable=_fake_llm,
+        )
+        assert res1["status"] == "note_sent"
+        assert res1["step_id"] == "cs-01"
+        note_body = mock_http.call_args_list[0].kwargs["json"]
+        kb = note_body["reply_markup"]["inline_keyboard"]
+        assert kb[0][0]["callback_data"] == f"quiz:start:{res1['batch_token']}"
+        assert kb[1][0]["text"] == "📖 Explain More"
+        explain_cb = kb[1][0]["callback_data"]
+        assert explain_cb == f"quiz:explain:cs-01:{res1['batch_token']}"
+
+        # 2. Tap Explain More before starting test
+        res_exp = handle_quiz_webhook_update(
+            {"callback_query": {"id": "cb-exp", "data": explain_cb, "message": {"chat": {"id": 12345}}}},
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            allowed_chat_id="12345",
+            deliver_live=True,
+            llm_callable=_fake_llm,
+        )
+        assert res_exp["status"] == "explained"
+        assert res_exp["step_id"] == "cs-01"
+        exp_msg = mock_http.call_args_list[-1].kwargs["json"]
+        assert "Deeper Look" in exp_msg["text"]
+        assert exp_msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"quiz:start:{res1['batch_token']}"
+
+        # 3. Start the 3-question test -> footer has Next Step, Repeat, Explain More
+        res_start = handle_quiz_webhook_update(
+            {"callback_query": {"id": "cb-start", "data": kb[0][0]["callback_data"], "message": {"chat": {"id": 12345}}}},
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            allowed_chat_id="12345",
+            deliver_live=True,
+        )
+        assert res_start["status"] == "sent"
+        assert res_start["sent_count"] == 3
+        footer_msg = mock_http.call_args_list[-1].kwargs["json"]
+        footer_kb = footer_msg["reply_markup"]["inline_keyboard"]
+        assert footer_kb[0][0]["callback_data"] == "quiz:next_step:C#:cs-02"
+        assert "Next Step:" in footer_kb[0][0]["text"]
+        assert footer_kb[1][0]["callback_data"] == "quiz:repeat:cs-01"
+        assert footer_kb[1][1]["callback_data"] == "quiz:explain:cs-01"
+
+        # 4. Tap Next Step -> advances to cs-02 and includes Recap link in prompt
+        res_next = handle_quiz_webhook_update(
+            {"callback_query": {"id": "cb-next", "data": "quiz:next_step:C#:cs-02", "message": {"chat": {"id": 12345}}}},
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            allowed_chat_id="12345",
+            deliver_live=True,
+            llm_callable=_fake_llm,
+        )
+        assert res_next["status"] == "note_sent"
+        assert res_next["step_id"] == "cs-02"
+        assert store.get_quiz_roadmap_state("C#")["current_step_index"] == 1
+        assert "Recap link:" in captured_prompts[-1]
+        assert "What is C# & .NET?" in captured_prompts[-1]
+
+        # 5. Tap Repeat -> stays on cs-02
+        res_rep = handle_quiz_webhook_update(
+            {"callback_query": {"id": "cb-rep", "data": "quiz:repeat:cs-02", "message": {"chat": {"id": 12345}}}},
+            store,
+            DEFAULT_PROFILE,
+            bot_token="fake-token",
+            allowed_chat_id="12345",
+            deliver_live=True,
+            llm_callable=_fake_llm,
+        )
+        assert res_rep["status"] == "note_sent"
+        assert res_rep["step_id"] == "cs-02"
+
+    store.close()

@@ -176,6 +176,13 @@ class SQLiteStore:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS quiz_roadmap_progress (
+                track TEXT PRIMARY KEY,
+                current_step_index INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'roadmap',
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS notified_hr_replies (
                 reply_message_id TEXT PRIMARY KEY,
                 job_id TEXT,
@@ -791,6 +798,42 @@ class SQLiteStore:
         self._conn.execute("DELETE FROM pending_quiz_batches WHERE token = ?", (token,))
         self._conn.commit()
         return json.loads(str(row["payload_json"]))
+
+    def get_quiz_roadmap_state(self, track: str = "C#") -> Dict[str, Any]:
+        """Return persisted roadmap step index and mode ('roadmap' or 'random') for a track."""
+        row = self._conn.execute(
+            "SELECT track, current_step_index, mode, updated_at FROM quiz_roadmap_progress WHERE track = ?",
+            (track,),
+        ).fetchone()
+        if not row:
+            return {"track": track, "current_step_index": 0, "mode": "roadmap", "updated_at": ""}
+        return {
+            "track": str(row["track"]),
+            "current_step_index": int(row["current_step_index"]),
+            "mode": str(row["mode"] or "roadmap"),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def set_quiz_roadmap_state(
+        self,
+        track: str = "C#",
+        current_step_index: Optional[int] = None,
+        mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Upsert roadmap step index and/or mode for a track."""
+        cur = self.get_quiz_roadmap_state(track)
+        next_idx = max(0, int(current_step_index)) if current_step_index is not None else cur["current_step_index"]
+        next_mode = mode if mode in ("roadmap", "random") else cur["mode"]
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO quiz_roadmap_progress (track, current_step_index, mode, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (track, next_idx, next_mode, now),
+        )
+        self._conn.commit()
+        return {"track": track, "current_step_index": next_idx, "mode": next_mode, "updated_at": now}
 
     def check_hr_role_send_cooldown(
         self,

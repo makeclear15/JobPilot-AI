@@ -221,6 +221,7 @@ Both stores maintain 11 identical tables:
 - `api_usage_log` (Hunter/Snov daily/monthly quota tracking)
 - `quiz_history` (sent quiz batch keys & questions to prevent repeats)
 - `custom_quiz_topics` & `automatic_quiz_topics` (user-managed interview quiz topics)
+- `quiz_roadmap_progress` (step-by-step C# roadmap cursor & `roadmap`/`random` mode, exposed via `GET`/`PUT /api/quiz/roadmap`)
 
 ### 5.6 Frontend SPA (`frontend/src/App.tsx`)
 Single-page React + TypeScript application with 8 views (`Page` union):

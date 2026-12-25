@@ -1086,6 +1086,12 @@ class QuizTopicRequest(BaseModel):
     topic: str
 
 
+class QuizRoadmapUpdateRequest(BaseModel):
+    track: str = "C#"
+    current_step_index: Optional[int] = None
+    mode: Optional[str] = None
+
+
 @app.post("/webhooks/quiz-telegram")
 async def quiz_telegram_webhook(request: Request):
     """Telegram webhook endpoint for JobPilot Quiz bot (outside /api/* so mobile /quiz wakes Render)."""
@@ -1172,6 +1178,39 @@ def trigger_quiz_batch(req: Optional[TriggerQuizRequest] = None):
         gemini_model=settings.gemini_model,
         deliver_live=True,
     )
+
+
+@app.get("/api/quiz/roadmap")
+def get_quiz_roadmap(track: str = "C#"):
+    """Return the ordered study roadmap steps and current progress for a track."""
+    from app.services.quiz_roadmap import get_roadmap_steps, get_step_context
+
+    state = store.get_quiz_roadmap_state(track)
+    steps = get_roadmap_steps(track)
+    ctx = get_step_context(state["current_step_index"], track)
+    return {
+        "track": track,
+        "mode": state["mode"],
+        "current_step_index": ctx["index"],
+        "total_steps": ctx["total"],
+        "current_step": ctx["current"].model_dump(),
+        "previous_step": ctx["previous"].model_dump() if ctx["previous"] else None,
+        "next_step": ctx["next"].model_dump() if ctx["next"] else None,
+        "steps": [s.model_dump() for s in steps],
+    }
+
+
+@app.put("/api/quiz/roadmap")
+def update_quiz_roadmap(req: QuizRoadmapUpdateRequest):
+    """Switch quiz mode ('roadmap' | 'random') or jump to a specific roadmap step."""
+    if req.mode is not None and req.mode not in ("roadmap", "random"):
+        raise HTTPException(status_code=400, detail="mode must be 'roadmap' or 'random'.")
+    state = store.set_quiz_roadmap_state(
+        track=req.track,
+        current_step_index=req.current_step_index,
+        mode=req.mode,
+    )
+    return {"status": "updated", **state}
 
 
 @app.post("/api/quiz/webhook/register")
