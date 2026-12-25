@@ -11,6 +11,11 @@ from pydantic import BaseModel, Field
 from app.core.http_retry import request_with_retry
 from app.core.logging import get_logger, log_error
 from app.models.profile import CandidateProfile, DEFAULT_PROFILE
+from app.services.quiz_roadmap import (
+    get_next_step_index,
+    get_step_context,
+    get_step_index_by_id,
+)
 
 logger = get_logger("services.quiz_bot")
 
@@ -212,35 +217,90 @@ def pick_topics_and_difficulties(
 def _build_quiz_prompt(
     pairs: List[Tuple[str, str]],
     recent_questions: Optional[List[str]] = None,
+    roadmap_ctx: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Build an interview-question-pattern MCQ prompt with a brief pre-quiz concept note."""
+    """Build a single-concept, plain-language micro-lesson prompt + aligned MCQs."""
     _ = recent_questions  # Repeated high-frequency interview questions are intentionally allowed.
     topics_block = "\n".join(
         f"- Question {i + 1}: topic=\"{topic}\", difficulty=\"{diff}\""
         for i, (topic, diff) in enumerate(pairs)
     )
 
+    if roadmap_ctx and roadmap_ctx.get("current"):
+        cur = roadmap_ctx["current"]
+        prev = roadmap_ctx.get("previous")
+        idx = int(roadmap_ctx.get("index", 0)) + 1
+        total = int(roadmap_ctx.get("total", 1))
+        recap_rule = (
+            f"• Recap link: <1 plain sentence connecting previous step \"{prev.concept}\" to today's step \"{cur.concept}\">\n"
+            if prev
+            else ""
+        )
+        return (
+            f"You are teaching Step {idx}/{total} ({cur.stage}) of a beginner-to-advanced {cur.track} study roadmap.\n"
+            f"Exact concept for this batch: \"{cur.concept}\"\n"
+            f"Focus hint: {cur.summary_hint}\n"
+            "Step 1: Write a clear, simple, human-readable `study_note` explaining ONLY this ONE concept "
+            "in plain everyday English (avoid heavy jargon; explain it so anyone can grasp it on the first read).\n"
+            "Structure `study_note` with short '• ' bullet lines:\n"
+            f"{recap_rule}"
+            f"• Concept: {cur.concept}\n"
+            "• What is it?: <1-2 simple sentences explaining it clearly>\n"
+            "• Why is it used?: <1-2 simple sentences on the real problem it solves>\n"
+            "• Simple example: <1 short, relatable real-life or C# code example>\n"
+            "• Remember: <1 crisp takeaway line>\n"
+            "Keep `study_note` plain text and <= 900 chars so it reads easily on mobile.\n"
+            f"Step 2: Generate EXACTLY one technical interview MCQ per slot below, ALL based strictly on \"{cur.concept}\" "
+            "(test different angles: what it is, why/when it matters, and a practical scenario). "
+            "Do NOT mix multiple concepts or jump ahead to later topics.\n"
+            "Slots:\n"
+            f"{topics_block}\n\n"
+            "Strict rules:\n"
+            "1. Return ONLY valid JSON with keys \"study_note\" (string) and \"questions\" (array of objects).\n"
+            "2. `study_note` must teach ONLY this single roadmap concept in simple, human-readable language (<= 900 chars).\n"
+            "3. ALL questions must test this exact same single concept.\n"
+            "4. Each question object must have: topic (string), difficulty (easy|medium|hard), "
+            "question (string, SHORT 1-line interview question: ideally <= 80 chars, STRICT MAX 100 chars), "
+            "options (array of EXACTLY 4 distinct strings, each MAX 90 chars), "
+            "correct_option_id (integer 0, 1, 2, or 3), "
+            "explanation (string, simple and human-readable, MAX 180 chars).\n"
+            "5. Exactly 1 option is the best interview answer and 3 are realistic wrong distractors.\n"
+            "6. Keep both `study_note` and every question simple, clear, and easy to scan on mobile.\n"
+        )
+
     batch_topic = pairs[0][0] if pairs else "Software Engineering"
     return (
-        f"You are preparing a quick read-and-test micro-lesson on ONE focused topic: \"{batch_topic}\" "
+        f"You are preparing a quick, easy-to-understand micro-lesson inside \"{batch_topic}\" "
         "for a software engineer with 2-4 years of experience.\n"
-        f"Step 1: Write a SHORT, brief concept note (`study_note`) teaching 2-3 key interview concepts within \"{batch_topic}\" "
-        "(2-3 short bullet points, 1-2 crisp sentences per bullet, total <= 650 chars, plain text with '• ' bullets).\n"
-        f"Step 2: Generate EXACTLY one real-world technical interview MCQ on \"{batch_topic}\" per slot below, "
-        "directly testing the concepts taught in `study_note` so the candidate can read the short note and immediately take the quick 3-question test.\n"
-        "Use a genuine interviewer question pattern (practical scenario/debugging, trade-off 'Why X over Y?', 'What happens when...?').\n"
+        f"Step 1: Pick ONLY ONE single specific concept within \"{batch_topic}\" "
+        "(for example, inside \"REST APIs\" pick just \"Idempotency\" — do NOT mix multiple concepts like "
+        "Idempotency, Statelessness, and Richardson Maturity Level in the same note).\n"
+        "Step 2: Write a clear, simple, human-readable `study_note` explaining ONLY that ONE concept "
+        "in plain everyday English (avoid heavy jargon; explain it so anyone can grasp it on the first read).\n"
+        "Structure `study_note` with short '• ' bullet lines:\n"
+        "• Concept: <Name of the single concept>\n"
+        "• What is it?: <1-2 simple sentences explaining it clearly>\n"
+        "• Why is it used?: <1-2 simple sentences on the real problem it solves>\n"
+        "• Simple example: <1 short, relatable real-life or API/code example>\n"
+        "• Remember: <1 crisp takeaway line>\n"
+        "Keep `study_note` plain text and <= 900 chars so it reads easily on mobile.\n"
+        "Step 3: Generate EXACTLY one technical interview MCQ per slot below, ALL based strictly on that "
+        "SAME single concept taught in `study_note` (test different angles: what it is, why/when it matters, "
+        "and a practical scenario). Do NOT introduce unrelated concepts in the questions.\n"
         "Repeating classic or high-frequency interview questions from earlier sessions is completely fine.\n"
         "Slots:\n"
         f"{topics_block}\n\n"
         "Strict rules:\n"
         "1. Return ONLY valid JSON with keys \"study_note\" (string) and \"questions\" (array of objects).\n"
-        f"2. `study_note` must be brief, clear, and cover the key concepts of \"{batch_topic}\" tested in `questions` (<= 650 chars).\n"
-        "3. Each question object must have: topic (string), difficulty (easy|medium|hard), "
+        "2. `study_note` must teach ONLY ONE concept in simple, human-readable language (<= 900 chars).\n"
+        "3. ALL questions must test that exact same single concept.\n"
+        "4. Each question object must have: topic (string), difficulty (easy|medium|hard), "
         "question (string, SHORT 1-line interview question: ideally <= 80 chars, STRICT MAX 100 chars), "
         "options (array of EXACTLY 4 distinct strings, each MAX 90 chars), "
-        "correct_option_id (integer 0, 1, 2, or 3), explanation (string, MAX 180 chars).\n"
-        "4. Exactly 1 option is the best interview answer and 3 are realistic wrong distractors.\n"
-        "5. Keep both `study_note` and every question concise and easy to scan on mobile.\n"
+        "correct_option_id (integer 0, 1, 2, or 3), "
+        "explanation (string, simple and human-readable, MAX 180 chars).\n"
+        "5. Exactly 1 option is the best interview answer and 3 are realistic wrong distractors.\n"
+        "6. Keep both `study_note` and every question simple, clear, and easy to scan on mobile.\n"
     )
 
 
@@ -333,11 +393,15 @@ def generate_quiz_batch(
     llm_callable: Optional[Callable[[str], str]] = None,
     rng: Optional[random.Random] = None,
     topic: Optional[str] = None,
+    roadmap_ctx: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[QuizQuestion], str]:
     """Generate a brief concept `study_note` + `batch_size` aligned interview MCQs."""
     recent = recent_questions or []
-    pairs = pick_topics_and_difficulties(skills, batch_size=batch_size, rng=rng, topic_override=topic)
-    prompt = _build_quiz_prompt(pairs, recent)
+    effective_topic = topic
+    if roadmap_ctx and roadmap_ctx.get("current") and not effective_topic:
+        effective_topic = roadmap_ctx["current"].concept
+    pairs = pick_topics_and_difficulties(skills, batch_size=batch_size, rng=rng, topic_override=effective_topic)
+    prompt = _build_quiz_prompt(pairs, recent, roadmap_ctx=roadmap_ctx)
 
     if llm_callable is not None:
         try:
@@ -439,8 +503,9 @@ def send_quiz_study_note(
     study_note: str,
     topic: Optional[str] = None,
     batch_token: Optional[str] = None,
+    explain_callback: Optional[str] = None,
 ) -> bool:
-    """Send a brief pre-quiz concept note with an inline 'Start 3-Question Test' button."""
+    """Send a brief pre-quiz concept note with 'Start 3-Question Test' and optional 'Explain More' buttons."""
     clean = _normalize_study_note(study_note)
     if not clean:
         return False
@@ -449,12 +514,13 @@ def send_quiz_study_note(
         "chat_id": str(chat_id),
         "text": f"{header}\n\n{clean}",
     }
+    keyboard: List[List[Dict[str, str]]] = []
     if batch_token:
-        payload["reply_markup"] = {
-            "inline_keyboard": [
-                [{"text": "📝 Start 3-Question Test", "callback_data": f"quiz:start:{batch_token}"}]
-            ]
-        }
+        keyboard.append([{"text": "📝 Start 3-Question Test", "callback_data": f"quiz:start:{batch_token}"}])
+    if explain_callback:
+        keyboard.append([{"text": "📖 Explain More", "callback_data": explain_callback}])
+    if keyboard:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
     resp = request_with_retry(
         "POST",
         f"https://api.telegram.org/bot{bot_token}/sendMessage",
@@ -504,15 +570,146 @@ def send_quiz_poll(
     return bool(resp.json().get("ok", False))
 
 
-def send_quiz_footer(bot_token: str, chat_id: str, label: str = "Batch complete") -> bool:
-    """Send a compact footer with a one-tap inline button for another 3 random questions."""
+def send_quiz_footer(
+    bot_token: str,
+    chat_id: str,
+    label: str = "Batch complete",
+    *,
+    step_id: Optional[str] = None,
+    track: Optional[str] = None,
+    next_step_id: Optional[str] = None,
+    next_concept: Optional[str] = None,
+) -> bool:
+    """Send a compact footer with roadmap navigation ('Next Step', 'Repeat', 'Explain More') or random 'Next 3'."""
+    if step_id and track:
+        target_next = next_step_id or "cs-01"
+        next_label = f"➡️ Next Step: {_truncate(next_concept, 28)}" if next_concept else f"🔄 Restart {track} Roadmap"
+        keyboard = [
+            [{"text": next_label, "callback_data": f"quiz:next_step:{track}:{target_next}"}],
+            [
+                {"text": "🔁 Repeat This Concept", "callback_data": f"quiz:repeat:{step_id}"},
+                {"text": "📖 Explain More", "callback_data": f"quiz:explain:{step_id}"},
+            ],
+        ]
+        text = f"🎯 {label}. Choose what to do next:"
+    else:
+        keyboard = [[{"text": "🎯 Next 3 Questions", "callback_data": "quiz:next"}]]
+        text = f"🎯 {label}. Tap below anytime for 3 more random interview questions:"
+
     payload = {
         "chat_id": str(chat_id),
-        "text": f"🎯 {label}. Tap below anytime for 3 more random interview questions:",
-        "reply_markup": {
-            "inline_keyboard": [[{"text": "🎯 Next 3 Questions", "callback_data": "quiz:next"}]]
-        },
+        "text": text,
+        "reply_markup": {"inline_keyboard": keyboard},
     }
+    resp = request_with_retry(
+        "POST",
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        max_attempts=2,
+        json=payload,
+        timeout=10,
+    )
+    return resp.status_code == 200 and bool(resp.json().get("ok", False))
+
+
+def generate_concept_deep_dive(
+    concept: str,
+    summary_hint: str = "",
+    *,
+    groq_api_key: str = "",
+    groq_model: str = "openai/gpt-oss-20b",
+    gemini_api_key: str = "",
+    gemini_model: str = "gemini-3.5-flash-lite",
+    llm_callable: Optional[Callable[[str], str]] = None,
+) -> str:
+    """Generate a simple, human-readable deeper explanation with a short code/API example."""
+    prompt = (
+        f"Explain the software engineering concept \"{concept}\" in simple, plain, human-readable English "
+        "for someone preparing for a 2-4 year developer interview.\n"
+        f"{('Context: ' + summary_hint) if summary_hint else ''}\n"
+        "Use short '• ' bullet points:\n"
+        "• Simple analogy: <1 everyday analogy>\n"
+        "• How it works in code: <2-4 short lines or a tiny C#/API snippet>\n"
+        "• Common mistake to avoid: <1-2 plain sentences>\n"
+        "• Interview follow-up: <1 common question interviewers ask next + short answer>\n"
+        "Keep it plain text (no markdown code fences or **bold**), <= 1100 chars, super easy to read on mobile."
+    )
+    raw = ""
+    if llm_callable is not None:
+        try:
+            raw = llm_callable(prompt)
+        except Exception as exc:
+            log_error(logger, "quiz_explain_custom", exc, warn_only=True)
+    if not raw and groq_api_key.strip():
+        try:
+            resp = request_with_retry(
+                "POST",
+                "https://api.groq.com/openai/v1/chat/completions",
+                max_attempts=2,
+                headers={"Authorization": f"Bearer {groq_api_key.strip()}", "Content-Type": "application/json"},
+                json={
+                    "model": groq_model or "openai/gpt-oss-20b",
+                    "temperature": 0.5,
+                    "messages": [
+                        {"role": "system", "content": "You are a patient, plain-speaking senior .NET mentor."},
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+                timeout=20,
+            )
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"]
+        except Exception as exc:
+            log_error(logger, "quiz_explain_groq", exc, warn_only=True)
+    if not raw and gemini_api_key.strip():
+        try:
+            from google import genai  # type: ignore
+
+            client = genai.Client(api_key=gemini_api_key)
+            interaction = client.interactions.create(model=gemini_model, input=prompt, store=False)
+            raw = interaction.output_text or ""
+        except Exception as exc:
+            log_error(logger, "quiz_explain_gemini", exc, warn_only=True)
+
+    if raw and raw.strip():
+        return _normalize_study_note(raw)
+    hint_line = summary_hint or f"{concept} is a core interview topic — focus on what problem it solves and when to use it."
+    return _normalize_study_note(
+        f"• Simple breakdown: {hint_line}\n"
+        f"• Interview tip: Explain the 'why' first, then give one concrete C#/.NET example from your project."
+    )
+
+
+def send_quiz_deep_dive(
+    bot_token: str,
+    chat_id: str,
+    concept: str,
+    explanation_text: str,
+    *,
+    step_id: Optional[str] = None,
+    track: Optional[str] = None,
+    next_step_id: Optional[str] = None,
+    next_concept: Optional[str] = None,
+    batch_token: Optional[str] = None,
+) -> bool:
+    """Send the 'Explain More' follow-up message with quick action buttons below it."""
+    clean = _normalize_study_note(explanation_text)
+    if not clean:
+        return False
+    keyboard: List[List[Dict[str, str]]] = []
+    if batch_token:
+        keyboard.append([{"text": "📝 Start 3-Question Test", "callback_data": f"quiz:start:{batch_token}"}])
+    elif step_id and track:
+        target_next = next_step_id or "cs-01"
+        next_label = f"➡️ Next Step: {_truncate(next_concept, 28)}" if next_concept else f"🔄 Restart {track} Roadmap"
+        keyboard.append([{"text": next_label, "callback_data": f"quiz:next_step:{track}:{target_next}"}])
+        keyboard.append([{"text": "🔁 Repeat This Concept", "callback_data": f"quiz:repeat:{step_id}"}])
+
+    payload: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "text": f"📖 Deeper Look — {concept}\n\n{clean}",
+    }
+    if keyboard:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
     resp = request_with_retry(
         "POST",
         f"https://api.telegram.org/bot{bot_token}/sendMessage",
@@ -547,6 +744,8 @@ def run_quiz_batch(
     batch_key: Optional[str] = None,
     topic: Optional[str] = None,
     list_type: Optional[str] = None,
+    track: str = "C#",
+    step_id_override: Optional[str] = None,
     groq_api_key: str = "",
     groq_model: str = "openai/gpt-oss-20b",
     gemini_api_key: str = "",
@@ -554,13 +753,25 @@ def run_quiz_batch(
     deliver_live: bool = True,
     llm_callable: Optional[Callable[[str], str]] = None,
 ) -> Dict[str, Any]:
-    """Generate, deliver, and record one batch of quiz polls."""
+    """Generate, deliver, and record one batch of quiz polls (roadmap-aware when no topic override is given)."""
     if source == "scheduled" and batch_key and store.has_quiz_batch_sent(batch_key):
         return {"status": "already_sent", "batch_key": batch_key, "sent_count": 0}
 
     clean_topic = (topic or "").strip() or None
+    roadmap_ctx: Optional[Dict[str, Any]] = None
+    if not clean_topic and hasattr(store, "get_quiz_roadmap_state"):
+        rm_state = store.get_quiz_roadmap_state(track)
+        if step_id_override or rm_state.get("mode", "roadmap") == "roadmap":
+            step_idx = rm_state.get("current_step_index", 0)
+            if step_id_override:
+                found_idx = get_step_index_by_id(step_id_override, track)
+                if found_idx is not None:
+                    step_idx = found_idx
+                    store.set_quiz_roadmap_state(track, current_step_index=step_idx)
+            roadmap_ctx = get_step_context(step_idx, track)
+
     skills_pool = list(profile.core_skills)
-    if not clean_topic and hasattr(store, "list_quiz_topics"):
+    if not clean_topic and not roadmap_ctx and hasattr(store, "list_quiz_topics"):
         target_list = list_type or ("automatic" if source == "scheduled" else "automatic")
         try:
             rows = store.list_quiz_topics(target_list)
@@ -586,9 +797,21 @@ def run_quiz_batch(
         gemini_model=gemini_model,
         llm_callable=llm_callable,
         topic=clean_topic,
+        roadmap_ctx=roadmap_ctx,
     )
 
-    batch_topic = clean_topic or (questions[0].topic if questions else None)
+    cur_step = roadmap_ctx["current"] if roadmap_ctx else None
+    next_step = roadmap_ctx["next"] if roadmap_ctx else None
+    batch_topic = clean_topic or (cur_step.concept if cur_step else (questions[0].topic if questions else None))
+    note_header_topic = (
+        f"Step {roadmap_ctx['index'] + 1}/{roadmap_ctx['total']} • {cur_step.concept}"
+        if roadmap_ctx and cur_step
+        else batch_topic
+    )
+
+    # Advance pointer automatically after scheduled batches so the next scheduled slot progresses
+    if roadmap_ctx and source == "scheduled" and hasattr(store, "set_quiz_roadmap_state"):
+        store.set_quiz_roadmap_state(track, current_step_index=get_next_step_index(roadmap_ctx["index"], track))
 
     if deliver_live and bot_token and chat_id and study_note and hasattr(store, "save_pending_quiz_batch"):
         batch_token = uuid.uuid4().hex[:12]
@@ -598,15 +821,21 @@ def run_quiz_batch(
                 "topic": batch_topic,
                 "source": source,
                 "batch_key": batch_key,
+                "step_id": cur_step.step_id if cur_step else None,
+                "track": cur_step.track if cur_step else None,
+                "next_step_id": next_step.step_id if next_step else None,
+                "next_concept": next_step.concept if next_step else None,
                 "questions": [q.model_dump() for q in questions],
             },
         )
+        explain_cb = f"quiz:explain:{cur_step.step_id}:{batch_token}" if cur_step else None
         note_sent = send_quiz_study_note(
             bot_token,
             chat_id,
             study_note,
-            topic=batch_topic,
+            topic=note_header_topic,
             batch_token=batch_token,
+            explain_callback=explain_cb,
         )
         if note_sent and batch_key:
             store.record_quiz_question(
@@ -622,6 +851,8 @@ def run_quiz_batch(
             "batch_key": batch_key,
             "batch_token": batch_token,
             "topic": batch_topic,
+            "step_id": cur_step.step_id if cur_step else None,
+            "next_concept": next_step.concept if next_step else None,
             "mode": mode,
             "study_note": study_note,
             "requested_count": len(questions),
@@ -655,13 +886,23 @@ def run_quiz_batch(
             lbl = f"On-demand quiz ({batch_topic}) ready"
         else:
             lbl = "On-demand quiz ready"
-        send_quiz_footer(bot_token, chat_id, label=lbl)
+        send_quiz_footer(
+            bot_token,
+            chat_id,
+            label=lbl,
+            step_id=cur_step.step_id if cur_step else None,
+            track=cur_step.track if cur_step else None,
+            next_step_id=next_step.step_id if next_step else None,
+            next_concept=next_step.concept if next_step else None,
+        )
 
     return {
         "status": "sent" if sent_count > 0 else "failed",
         "source": source,
         "batch_key": batch_key,
         "topic": batch_topic,
+        "step_id": cur_step.step_id if cur_step else None,
+        "next_concept": next_step.concept if next_step else None,
         "mode": mode,
         "study_note": study_note,
         "requested_count": total,
@@ -714,7 +955,15 @@ def deliver_pending_quiz_batch(
             lbl = f"Quiz ({batch_topic}) complete"
         else:
             lbl = "Batch complete"
-        send_quiz_footer(bot_token, chat_id, label=lbl)
+        send_quiz_footer(
+            bot_token,
+            chat_id,
+            label=lbl,
+            step_id=pending.get("step_id"),
+            track=pending.get("track"),
+            next_step_id=pending.get("next_step_id"),
+            next_concept=pending.get("next_concept"),
+        )
 
     return {
         "status": "sent" if sent_count > 0 else "failed",
@@ -787,7 +1036,95 @@ def handle_quiz_webhook_update(
                 chat_id=from_chat,
                 deliver_live=deliver_live,
             )
+        if data.startswith("quiz:explain:"):
+            parts = data.split(":")
+            step_id = parts[2].strip() if len(parts) > 2 else ""
+            batch_token = parts[3].strip() if len(parts) > 3 else None
+            idx = get_step_index_by_id(step_id, "C#")
+            ctx = get_step_context(idx if idx is not None else 0, "C#")
+            cur_step = ctx["current"]
+            next_step = ctx["next"]
+            if deliver_live and bot_token and cq.get("id"):
+                _answer_callback_query(bot_token, str(cq["id"]), text=f"Explaining {cur_step.concept}...")
+            deep_text = generate_concept_deep_dive(
+                cur_step.concept,
+                cur_step.summary_hint,
+                groq_api_key=groq_api_key,
+                groq_model=groq_model,
+                gemini_api_key=gemini_api_key,
+                gemini_model=gemini_model,
+                llm_callable=llm_callable,
+            )
+            sent = False
+            if deliver_live and bot_token:
+                sent = send_quiz_deep_dive(
+                    bot_token,
+                    from_chat,
+                    cur_step.concept,
+                    deep_text,
+                    step_id=cur_step.step_id,
+                    track=cur_step.track,
+                    next_step_id=next_step.step_id if next_step else None,
+                    next_concept=next_step.concept if next_step else None,
+                    batch_token=batch_token,
+                )
+            return {
+                "status": "explained" if (sent or not deliver_live) else "failed",
+                "step_id": cur_step.step_id,
+                "concept": cur_step.concept,
+                "explanation": deep_text,
+            }
+        if data.startswith("quiz:repeat:"):
+            step_id = data.split("quiz:repeat:", 1)[1].strip()
+            if deliver_live and bot_token and cq.get("id"):
+                _answer_callback_query(bot_token, str(cq["id"]), text="Repeating concept with 3 fresh questions...")
+            return run_quiz_batch(
+                store,
+                profile,
+                bot_token=bot_token,
+                chat_id=from_chat,
+                batch_size=batch_size,
+                source="on_demand",
+                batch_key=None,
+                step_id_override=step_id,
+                groq_api_key=groq_api_key,
+                groq_model=groq_model,
+                gemini_api_key=gemini_api_key,
+                gemini_model=gemini_model,
+                deliver_live=deliver_live,
+                llm_callable=llm_callable,
+            )
+        if data.startswith("quiz:next_step:"):
+            parts = data.split(":")
+            track = parts[2].strip() if len(parts) > 2 else "C#"
+            target_step_id = parts[3].strip() if len(parts) > 3 else None
+            if not target_step_id and hasattr(store, "get_quiz_roadmap_state"):
+                cur_idx = store.get_quiz_roadmap_state(track).get("current_step_index", 0)
+                next_idx = get_next_step_index(cur_idx, track)
+                target_step_id = get_step_context(next_idx, track)["current"].step_id
+            if deliver_live and bot_token and cq.get("id"):
+                _answer_callback_query(bot_token, str(cq["id"]), text="Loading next roadmap step...")
+            return run_quiz_batch(
+                store,
+                profile,
+                bot_token=bot_token,
+                chat_id=from_chat,
+                batch_size=batch_size,
+                source="on_demand",
+                batch_key=None,
+                track=track,
+                step_id_override=target_step_id,
+                groq_api_key=groq_api_key,
+                groq_model=groq_model,
+                gemini_api_key=gemini_api_key,
+                gemini_model=gemini_model,
+                deliver_live=deliver_live,
+                llm_callable=llm_callable,
+            )
         if data == "quiz:next":
+            if hasattr(store, "get_quiz_roadmap_state") and store.get_quiz_roadmap_state("C#").get("mode", "roadmap") == "roadmap":
+                cur_idx = store.get_quiz_roadmap_state("C#").get("current_step_index", 0)
+                store.set_quiz_roadmap_state("C#", current_step_index=get_next_step_index(cur_idx, "C#"))
             if deliver_live and bot_token and cq.get("id"):
                 _answer_callback_query(bot_token, str(cq["id"]))
             return run_quiz_batch(
