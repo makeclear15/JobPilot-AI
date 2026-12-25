@@ -2,6 +2,7 @@
 
 import json
 import random
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -130,10 +131,31 @@ class QuizBatchPayload(BaseModel):
 
 
 def _normalize_study_note(text: str) -> str:
-    """Clean and bound the brief pre-quiz concept note for mobile Telegram reading."""
-    lines = [" ".join(line.split()).strip() for line in (text or "").splitlines()]
-    non_empty = [line for line in lines if line]
-    joined = "\n".join(non_empty).strip()
+    """Clean, split inline bullets, indent, and bound the study note for Telegram reading."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+
+    # Split inline '•' bullets onto separate lines (LLMs often collapse bullets into one paragraph).
+    raw = re.sub(r"\s*•\s+", "\n• ", raw)
+
+    blocks: List[str] = []
+    for raw_line in raw.splitlines():
+        cleaned = " ".join(raw_line.split()).strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith(("- ", "* ")):
+            cleaned = "• " + cleaned[2:].strip()
+
+        # Format '• Label: body' as a bullet header followed by an indented body line.
+        m = re.match(r"^•\s*([^:\n/\"'()]{2,32}:)\s+(.+)$", cleaned)
+        if m:
+            label, body = m.group(1).strip(), m.group(2).strip()
+            blocks.append(f"• {label}\n  {body}")
+        else:
+            blocks.append(cleaned)
+
+    joined = "\n\n".join(blocks).strip()
     if len(joined) <= TELEGRAM_MAX_STUDY_NOTE_LEN:
         return joined
     return joined[: TELEGRAM_MAX_STUDY_NOTE_LEN - 1].rstrip() + "…"

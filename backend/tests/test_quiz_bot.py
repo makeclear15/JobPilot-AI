@@ -653,3 +653,33 @@ def test_roadmap_flow_explain_more_repeat_and_next_step():
         assert res_rep["step_id"] == "cs-02"
 
     store.close()
+
+
+def test_normalize_study_note_splits_inline_bullets_and_indents_sections():
+    from app.services.quiz_bot import _normalize_study_note
+
+    collapsed = (
+        '• Concept: What is C# & .NET? • What is it?: C# is a programming language, '
+        '.NET is a runtime and framework that runs C# code. • Why is it used?: It lets '
+        'developers build web, desktop, mobile, cloud, and game apps quickly. • Simple '
+        'example: Console.WriteLine("Hello"); • Remember: C# + .NET = fast, versatile app building.'
+    )
+    formatted = _normalize_study_note(collapsed)
+    expected = (
+        "• Concept:\n"
+        "  What is C# & .NET?\n\n"
+        "• What is it?:\n"
+        "  C# is a programming language, .NET is a runtime and framework that runs C# code.\n\n"
+        "• Why is it used?:\n"
+        "  It lets developers build web, desktop, mobile, cloud, and game apps quickly.\n\n"
+        "• Simple example:\n"
+        '  Console.WriteLine("Hello");\n\n'
+        "• Remember:\n"
+        "  C# + .NET = fast, versatile app building."
+    )
+    assert formatted == expected
+
+    dash_input = "- Simple analogy: Think of it like a power outlet.\n* Plain point without colon"
+    assert _normalize_study_note(dash_input) == (
+        "• Simple analogy:\n  Think of it like a power outlet.\n\n• Plain point without colon"
+    )
