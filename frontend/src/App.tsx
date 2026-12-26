@@ -5,6 +5,8 @@ const TOKEN_KEY = 'jobpilot_admin_token';
 const CACHE_KEY = 'jobpilot_dashboard_cache_v1';
 const SCORE_THRESHOLD = 6.0;
 let _onUnauthorized: (() => void) | null = null;
+let _onWakeStatus: ((msg: string) => void) | null = null;
+let _wakePromise: Promise<boolean> | null = null;
 
 const EMPTY_PROFILE_FORM: ProfileFormState = {
   full_name: '',
@@ -101,9 +103,41 @@ const clearAllBrowserSessionData = async (): Promise<void> => {
 };
 
 const _origFetch = window.fetch.bind(window);
+
+const ensureBackendAwake = async (): Promise<boolean> => {
+  if (_wakePromise) return _wakePromise;
+  _wakePromise = (async () => {
+    _onWakeStatus?.('Backend is asleep — waking up server, please wait...');
+    const maxAttempts = 15;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+      try {
+        const res = await _origFetch(`${API}/health`, { signal: controller.signal });
+        window.clearTimeout(timeoutId);
+        if (res.ok) {
+          _onWakeStatus?.('Backend is awake.');
+          return true;
+        }
+      } catch {
+        window.clearTimeout(timeoutId);
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+      }
+    }
+    _onWakeStatus?.('Backend did not wake up in time — please try again in a moment.');
+    return false;
+  })().finally(() => {
+    _wakePromise = null;
+  });
+  return _wakePromise;
+};
+
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const isApiCall = url.startsWith(API);
+  const isHealthCheck = url === `${API}/health` || url.startsWith(`${API}/health?`);
   let nextInit = init;
   if (isApiCall) {
     const token = localStorage.getItem(TOKEN_KEY) || '';
@@ -115,11 +149,33 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
       nextInit = { ...init, headers };
     }
   }
-  const res = await _origFetch(input, nextInit);
-  if (isApiCall && res.status === 401 && _onUnauthorized) {
+
+  let res: Response | null = null;
+  let fetchErr: unknown = null;
+  try {
+    res = await _origFetch(input, nextInit);
+  } catch (err) {
+    fetchErr = err;
+  }
+
+  const isColdStartFailure =
+    fetchErr !== null || (res !== null && (res.status === 502 || res.status === 503 || res.status === 504));
+
+  if (isApiCall && !isHealthCheck && isColdStartFailure) {
+    const awake = await ensureBackendAwake();
+    if (awake) {
+      res = await _origFetch(input, nextInit);
+      fetchErr = null;
+    }
+  }
+
+  if (fetchErr !== null) {
+    throw fetchErr;
+  }
+  if (isApiCall && res!.status === 401 && _onUnauthorized) {
     _onUnauthorized();
   }
-  return res;
+  return res!;
 };
 
 type Page =
@@ -1570,8 +1626,10 @@ export default function App() {
 
   useEffect(() => {
     _onUnauthorized = () => setAuthRequired(true);
+    _onWakeStatus = setStatusMsg;
     return () => {
       _onUnauthorized = null;
+      _onWakeStatus = null;
     };
   }, []);
 
