@@ -52,6 +52,10 @@ class CandidateProfile(BaseModel):
             "ASP.NET Core Developer",
             "ASP.NET Web API Developer",
             ".NET MAUI Developer",
+            ".NET MAUI Mobile Developer",
+            "Mobile App Developer",
+            "Mobile Application Developer",
+            "Cross-Platform Mobile Developer",
             ".NET Full Stack Developer",
             "Software Engineer - .NET",
             "Software Developer - .NET",
@@ -60,6 +64,10 @@ class CandidateProfile(BaseModel):
 
     excluded_roles: List[str] = Field(
         default_factory=lambda: [
+            "Cloud Developer",
+            "Cloud Engineer",
+            "DevOps Engineer",
+            "Site Reliability Engineer",
             "Java Developer",
             "Java Backend Developer",
             "Python Developer",
@@ -91,9 +99,6 @@ class CandidateProfile(BaseModel):
                     "JavaScript",
                     "SQL Server",
                     "Entity Framework",
-                    "Azure",
-                    "Docker",
-                    "Kubernetes",
                 ],
                 responsibilities=[
                     "Application development",

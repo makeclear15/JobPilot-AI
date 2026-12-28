@@ -203,3 +203,23 @@ def test_email_send_targets_user_account(monkeypatch):
     assert data["status"] == "sent"
     assert data["recipient"] == "dinesh15831@gmail.com"
     assert sent[0]["recipient"] == "dinesh15831@gmail.com"
+
+
+def test_auto_send_blocked_for_rejected_cloud_role_even_with_hr_email(monkeypatch):
+    from app import main as app_main
+
+    auto_sent_calls = []
+
+    def fake_auto_send(**kwargs):
+        auto_sent_calls.append(kwargs)
+        return {"status": "sent"}
+
+    monkeypatch.setattr("app.main.settings.auto_send_hr_emails", True)
+    monkeypatch.setattr("app.main._auto_draft_and_send_for_hr", fake_auto_send)
+
+    job = _sample_job(title="Cloud Developer - Hyderabad", url="https://example.com/job/cloud-999")
+    job.job_description = "Cloud Developer role with C#, Azure, Kubernetes. Send resume to hr@intellisovers.com."
+    res = app_main.intake_and_persist_job(job)
+
+    assert res.eligibility.decision.value == "REJECT"
+    assert auto_sent_calls == []

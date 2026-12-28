@@ -145,3 +145,40 @@ def test_foreign_job_only_locals_rejected_but_open_foreign_allowed():
         )
     )
     assert foreign_open.decision in (EligibilityDecision.ACCEPT, EligibilityDecision.REVIEW)
+
+
+def test_cloud_and_devops_rejected_even_with_dotnet_in_jd():
+    cloud_job = evaluate_eligibility(
+        _make_job(
+            company="Intellisovers",
+            job_title="Cloud Developer - Hyderabad",
+            job_location="Hyderabad",
+            job_description="Looking for Cloud Developer with C#, RESTful APIs, Azure, Docker, and Kubernetes.",
+        )
+    )
+    assert cloud_job.decision == EligibilityDecision.REJECT
+
+    devops_job = evaluate_eligibility(
+        _make_job(
+            job_title="DevOps Engineer",
+            job_description="Experience with CI/CD, C# scripts, and cloud infrastructure.",
+        )
+    )
+    assert devops_job.decision == EligibilityDecision.REJECT
+
+
+def test_mobile_app_development_roles_accepted_and_no_cloud_in_profile():
+    mobile_job = evaluate_eligibility(
+        _make_job(
+            job_title="Mobile App Developer",
+            job_description="Build cross-platform mobile applications with .NET MAUI, C#, and REST APIs.",
+        )
+    )
+    assert mobile_job.decision == EligibilityDecision.ACCEPT
+
+    from app.models.profile import CandidateProfile
+
+    default_profile = CandidateProfile()
+    acima = next(p for p in default_profile.projects if "Acima" in p.name)
+    for cloud_tech in ("Azure", "Docker", "Kubernetes"):
+        assert cloud_tech not in acima.technologies
