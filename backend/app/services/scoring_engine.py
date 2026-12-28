@@ -60,8 +60,12 @@ def score_job_against_profile(
     resp_pts = round(min(resp_hits / 4.0, 1.0) * 1.5, 2)
 
     # 4. Role relevance (10%)
-    role_pts = 1.0 if any(r.lower() in title_lower for r in [".net", "c#", "asp.net", "maui"]) else 0.5
-    role_note = "Directly aligned with target .NET roles." if role_pts == 1.0 else "Partially aligned .NET role."
+    role_pts = 1.0 if any(r.lower() in title_lower for r in [".net", "c#", "asp.net", "maui", "mobile", "xamarin"]) else 0.5
+    role_note = (
+        "Directly aligned with target .NET / Mobile App Development roles."
+        if role_pts == 1.0
+        else "Partially aligned .NET / Mobile role."
+    )
 
     # 5. Location compatibility (10%)
     loc = (job.job_location or "").lower()

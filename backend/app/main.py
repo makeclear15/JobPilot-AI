@@ -534,7 +534,12 @@ def intake_and_persist_job(job: JobOpportunityInput):
             hr_record = _hr_to_record(hr_contact)
             store.save_hr_contact(hr_record)
             sheets_tracker.upsert_hr_contact(hr_record)
-            if hr_contact.hr_email and settings.auto_send_hr_emails:
+            if (
+                hr_contact.hr_email
+                and settings.auto_send_hr_emails
+                and eligibility.decision != EligibilityDecision.REJECT
+                and (scoring and scoring.proceed_to_hr_research)
+            ):
                 try:
                     _auto_draft_and_send_for_hr(
                         job_id=storage_res["job_id"],

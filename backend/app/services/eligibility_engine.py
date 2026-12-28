@@ -19,6 +19,21 @@ _EXCLUDED_TITLE_PATTERNS = [
     r"\bangular\s+developer\b",
     r"\bfrontend\s+developer\b",
     r"\bfront-end\s+developer\b",
+    r"\bcloud\b",
+    r"\bdevops\b",
+    r"\bsre\b",
+    r"\bsite\s+reliability\b",
+    r"\baws\b",
+    r"\bazure\s+(?:developer|engineer|architect|administrator|admin|devops)\b",
+    r"\bgcp\b",
+    r"\bplatform\s+engineer\b",
+    r"\binfrastructure\b",
+    r"\bdata\s+(?:engineer|scientist|analyst)\b",
+    r"\bmachine\s+learning\b",
+    r"\bml\s+engineer\b",
+    r"\bqa\b",
+    r"\btest\s+engineer\b",
+    r"\bautomation\s+tester\b",
 ]
 
 _DOTNET_PATTERNS = [
@@ -27,6 +42,24 @@ _DOTNET_PATTERNS = [
     r"\bc#",
     r"\basp\.net\b",
     r"\bmaui\b",
+]
+
+_MOBILE_TITLE_PATTERNS = [
+    r"\bmobile\s+app(?:lication)?\s+(?:developer|engineer)\b",
+    r"\bmobile\s+(?:developer|engineer)\b",
+    r"\bcross[- ]platform\s+mobile\b",
+    r"\bxamarin\b",
+    r"\b\.net\s+maui\b",
+    r"\bmaui\b",
+]
+
+_GENERIC_DEV_TITLE_PATTERNS = [
+    r"\bsoftware\s+(?:engineer|developer)\b",
+    r"\bfull[- ]?stack\s+developer\b",
+    r"\bapplication\s+developer\b",
+    r"\bbackend\s+(?:engineer|developer)\b",
+    r"\bprogrammer\b",
+    r"\bassociate\s+(?:engineer|developer)\b",
 ]
 
 _FOREIGN_VISA_BLOCKER_PATTERNS = [
@@ -133,13 +166,15 @@ def evaluate_eligibility(
                 fingerprint=fp,
             )
 
-    # 5. Must be .NET-focused
+    # 5. Must be a .NET or Mobile App Development role
     has_dotnet_title = any(re.search(p, title_lower) for p in _DOTNET_PATTERNS)
+    has_mobile_title = any(re.search(p, title_lower) for p in _MOBILE_TITLE_PATTERNS)
+    has_generic_title = any(re.search(p, title_lower) for p in _GENERIC_DEV_TITLE_PATTERNS)
     has_dotnet_jd = any(re.search(p, jd_lower) for p in _DOTNET_PATTERNS)
-    if not (has_dotnet_title or has_dotnet_jd):
+    if not (has_dotnet_title or has_mobile_title or (has_generic_title and has_dotnet_jd)):
         return EligibilityResult(
             decision=EligibilityDecision.REJECT,
-            reasons=["Job is not .NET-focused."],
+            reasons=["Job is not a .NET or Mobile App Development role."],
             fingerprint=fp,
         )
 
