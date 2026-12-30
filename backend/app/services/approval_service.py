@@ -810,6 +810,8 @@ def _process_callback_query(
             job_id_lbl = _html.escape(str(outcome.get("job_id") or ""))
             act_lbl = _html.escape(str(outcome.get("action") or "action"))
             stat_lbl = _html.escape(str(outcome.get("status") or "done"))
+            reason_raw = str(outcome.get("reason") or "").strip()
+            reason_line = f"\n{_html.escape(reason_raw[:300])}" if reason_raw else ""
             request_with_retry(
                 "POST",
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
@@ -817,7 +819,7 @@ def _process_callback_query(
                 json={
                     "chat_id": chat_id,
                     "parse_mode": "HTML",
-                    "text": f"ℹ️ <b>JobPilot AI</b>  •  <code>{job_id_lbl}</code>\n{act_lbl} → <b>{stat_lbl}</b>",
+                    "text": f"ℹ️ <b>JobPilot AI</b>  •  <code>{job_id_lbl}</code>\n{act_lbl} → <b>{stat_lbl}</b>{reason_line}",
                 },
                 timeout=10,
             )

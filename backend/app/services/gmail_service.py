@@ -6,7 +6,19 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
+from app.core.logging import get_logger, log_error
 from app.db.sqlite_store import SQLiteStore
+
+logger = get_logger("services.gmail_service")
+
+
+class GmailAuthError(RuntimeError):
+    """Raised when Gmail OAuth token is missing, expired, or revoked (requires re-authorization)."""
+
+
+def _is_invalid_grant_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "invalid_grant" in text or "expired or revoked" in text
 
 GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
@@ -83,28 +95,110 @@ def _attach_pdf_files(msg: EmailMessage, paths: Sequence[str]) -> List[str]:
     return attached
 
 
-def load_gmail_service(credentials_path: str, token_path: str = "gmail-token.json"):
-    """Load an authenticated Gmail API service from an existing OAuth token."""
+def _resolve_token_file(credentials_path: str, token_path: str = "gmail-token.json") -> Optional[Path]:
+    """Locate an existing Gmail OAuth token file from explicit path or alongside credentials_path."""
+    token_file = Path(token_path)
+    if token_file.exists() and token_file.is_file():
+        return token_file
+    if credentials_path:
+        alt_token = Path(credentials_path).parent / "gmail-token.json"
+        if alt_token.exists() and alt_token.is_file():
+            return alt_token
+    return None
+
+
+def _load_refreshed_credentials(credentials_path: str, token_path: str = "gmail-token.json"):
+    """Load OAuth credentials and refresh access token if expired, raising GmailAuthError on invalid_grant."""
+    from google.auth.exceptions import RefreshError  # type: ignore
     from google.auth.transport.requests import Request  # type: ignore
     from google.oauth2.credentials import Credentials  # type: ignore
-    from googleapiclient.discovery import build  # type: ignore
 
-    token_file = Path(token_path)
-    if not token_file.exists():
-        alt_token = Path(credentials_path).parent / "gmail-token.json"
-        if alt_token.exists():
-            token_file = alt_token
-
-    if not token_file.exists():
-        raise RuntimeError(
-            "Gmail OAuth token not found. Run backend/scripts/auth_gmail.py once to authorize in browser."
+    token_file = _resolve_token_file(credentials_path, token_path)
+    if not token_file:
+        raise GmailAuthError(
+            "Gmail OAuth token not found. Run 'python backend/scripts/auth_gmail.py' locally "
+            "to authorize in browser and update GMAIL_TOKEN_B64 on Render."
         )
 
-    creds = Credentials.from_authorized_user_file(str(token_file), GMAIL_SCOPES)
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        token_file.write_text(creds.to_json(), encoding="utf-8")
+    try:
+        creds = Credentials.from_authorized_user_file(str(token_file), GMAIL_SCOPES)
+    except Exception as exc:
+        raise GmailAuthError(
+            f"Gmail OAuth token file is unreadable ({exc}). Re-run 'python backend/scripts/auth_gmail.py'."
+        ) from exc
 
+    if creds.expired or not creds.valid:
+        if not creds.refresh_token:
+            raise GmailAuthError(
+                "Gmail OAuth token has no refresh_token. Run 'python backend/scripts/auth_gmail.py' "
+                "to re-authorize with offline access and update GMAIL_TOKEN_B64 on Render."
+            )
+        try:
+            creds.refresh(Request())
+            token_file.write_text(creds.to_json(), encoding="utf-8")
+        except RefreshError as exc:
+            raise GmailAuthError(
+                "Gmail OAuth token has expired or been revoked (invalid_grant). "
+                "Run 'python backend/scripts/auth_gmail.py' locally to re-authorize and update GMAIL_TOKEN_B64 on Render."
+            ) from exc
+        except Exception as exc:
+            if _is_invalid_grant_error(exc):
+                raise GmailAuthError(
+                    "Gmail OAuth token has expired or been revoked (invalid_grant). "
+                    "Run 'python backend/scripts/auth_gmail.py' locally to re-authorize and update GMAIL_TOKEN_B64 on Render."
+                ) from exc
+            raise
+    return creds, token_file
+
+
+def check_gmail_auth_status(credentials_path: str, token_path: str = "gmail-token.json") -> Dict[str, Any]:
+    """Return non-throwing Gmail OAuth health status for diagnostics and UI indicators."""
+    creds_configured = bool(credentials_path and Path(credentials_path).exists())
+    token_file = _resolve_token_file(credentials_path, token_path)
+    if not token_file:
+        return {
+            "connected": False,
+            "status": "not_configured",
+            "credentials_configured": creds_configured,
+            "has_refresh_token": False,
+            "message": "Gmail OAuth token not found. Run backend/scripts/auth_gmail.py to authorize.",
+        }
+    try:
+        creds, resolved = _load_refreshed_credentials(credentials_path, token_path)
+        return {
+            "connected": True,
+            "status": "ok",
+            "credentials_configured": creds_configured,
+            "has_refresh_token": bool(creds.refresh_token),
+            "expiry": creds.expiry.isoformat() if creds.expiry else None,
+            "token_path": str(resolved),
+            "message": "Gmail OAuth token is valid.",
+        }
+    except GmailAuthError as exc:
+        return {
+            "connected": False,
+            "status": "expired_or_revoked",
+            "credentials_configured": creds_configured,
+            "has_refresh_token": False,
+            "token_path": str(token_file),
+            "message": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "connected": False,
+            "status": "error",
+            "credentials_configured": creds_configured,
+            "has_refresh_token": False,
+            "token_path": str(token_file),
+            "message": str(exc),
+        }
+
+
+def load_gmail_service(credentials_path: str, token_path: str = "gmail-token.json"):
+    """Load an authenticated Gmail API service from an existing OAuth token."""
+    from googleapiclient.discovery import build  # type: ignore
+
+    creds, _ = _load_refreshed_credentials(credentials_path, token_path)
     return build("gmail", "v1", credentials=creds)
 
 
@@ -223,7 +317,18 @@ def send_approved_email(
         )
         store.mark_email_sent(job_id, msg_id)
         return {"status": "sent", "gmail_message_id": msg_id, "attachments": combined_attachments}
+    except GmailAuthError as exc:
+        # Auth failed before any Gmail send API request was made; keep approval unlocked for retry after re-auth.
+        log_error(logger, "send_approved_email_auth", exc, context_id=job_id, warn_only=True)
+        return {"status": "send_failed", "error_code": "gmail_auth_required", "reason": str(exc)}
     except Exception as exc:  # noqa: BLE001
+        if _is_invalid_grant_error(exc):
+            msg = (
+                "Gmail OAuth token has expired or been revoked (invalid_grant). "
+                "Run 'python backend/scripts/auth_gmail.py' locally to re-authorize and update GMAIL_TOKEN_B64 on Render."
+            )
+            log_error(logger, "send_approved_email_auth", exc, context_id=job_id, warn_only=True)
+            return {"status": "send_failed", "error_code": "gmail_auth_required", "reason": msg}
         store.mark_email_send_failed(job_id, str(exc))
         return {"status": "send_failed", "reason": str(exc)}
 
@@ -271,7 +376,8 @@ def fetch_hr_replies(
             return []
         try:
             service = load_gmail_service(credentials_path)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            log_error(logger, "gmail_hr_reply_auth", exc, warn_only=True)
             return []
 
     try:

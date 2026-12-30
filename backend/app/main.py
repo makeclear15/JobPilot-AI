@@ -42,7 +42,13 @@ from app.services.email_generator import (
 )
 from app.services.fingerprint import compute_cross_portal_key
 from app.services.gemini_matcher import evaluate_with_gemini_and_retry, translate_job_to_english
-from app.services.gmail_service import fetch_hr_replies, send_approved_email, send_gmail_message
+from app.services.gmail_service import (
+    GmailAuthError,
+    check_gmail_auth_status,
+    fetch_hr_replies,
+    send_approved_email,
+    send_gmail_message,
+)
 from app.services.hr_research import HRContactResult, research_hr_contact
 from app.services.linkedin_intake import LinkedInPostIntakeRequest, extract_from_linkedin_post
 from app.services.sheets_tracker import GoogleSheetsTracker
@@ -1480,6 +1486,12 @@ def get_discovery_status() -> Dict[str, Any]:
     return _automation_status
 
 
+@app.get("/api/gmail/status")
+def get_gmail_status():
+    """Return Gmail OAuth connection and refresh-token health status."""
+    return check_gmail_auth_status(settings.gmail_credentials_path)
+
+
 @app.post("/api/gmail/check-replies")
 def check_gmail_hr_replies():
     """Manually trigger Gmail HR reply monitoring and Telegram notifications."""
@@ -1499,7 +1511,10 @@ def send_test_email():
     )
     if settings.dry_run_emails or not settings.gmail_credentials_path:
         return {"status": "dry_run_sent", "recipient": recipient, "subject": subject}
-    msg_id = send_gmail_message(settings.gmail_credentials_path, recipient, subject, body)
+    try:
+        msg_id = send_gmail_message(settings.gmail_credentials_path, recipient, subject, body)
+    except GmailAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
     return {"status": "sent", "recipient": recipient, "gmail_message_id": msg_id}
 
 
