@@ -413,6 +413,7 @@ const normalizeApprovalStatus = (status?: string): string => {
   }
   if (lower === 'approved') return 'Approved';
   if (lower === 'rejected') return 'Rejected';
+  if (lower === 'send_failed_locked') return 'Send Failed (Locked)';
   if (lower === 'sent' || lower === 'mail sent') return 'Sent';
   return s;
 };
@@ -1027,6 +1028,16 @@ export default function App() {
       refreshAll();
     } finally {
       setJobBusy(approval.job_id, false);
+    }
+  };
+
+  const checkGmailStatus = async () => {
+    try {
+      const res = await fetch(`${API}/api/gmail/status`);
+      const data = await res.json();
+      setStatusMsg(`Gmail OAuth (${data.status || 'unknown'}): ${data.message || 'Checked.'}`);
+    } catch {
+      setStatusMsg('Failed to check Gmail OAuth status.');
     }
   };
 
@@ -2800,6 +2811,13 @@ export default function App() {
                             <button
                               className="btn primary"
                               disabled={Boolean(busyJobs[a.job_id])}
+                              onClick={() => handleApproveAndSend(a)}
+                            >
+                              {busyJobs[a.job_id] ? 'Sending…' : 'Approve & Send Mail'}
+                            </button>
+                            <button
+                              className="btn"
+                              disabled={Boolean(busyJobs[a.job_id])}
                               onClick={() => handleApprovalAction(a.job_id, 'approve')}
                             >
                               {busyJobs[a.job_id] ? 'Working…' : 'Approve'}
@@ -2945,6 +2963,7 @@ export default function App() {
                 <div className="actions-row">
                   <button className="btn primary" onClick={() => runDiscovery(false)}>Run Live Discovery (APIs + Gmail Alerts)</button>
                   <button className="btn" onClick={() => runDiscovery(true)}>Run Sample Test Feed</button>
+                  <button className="btn" onClick={checkGmailStatus}>Check Gmail OAuth</button>
                 </div>
                 {snovUsage && (
                   <p className="label" style={{ marginTop: '0.6rem', marginBottom: 0 }}>

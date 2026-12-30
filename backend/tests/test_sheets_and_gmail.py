@@ -177,3 +177,117 @@ def test_config_materialize_secret_files_and_get_settings(tmp_path):
     assert sheets_target.read_text(encoding="utf-8") == '{"type":"service_account"}'
     assert not token_target.exists()
     assert get_settings().app_name == "JobPilot AI"
+
+
+def test_gmail_invalid_grant_raises_auth_error_and_does_not_lock_approval(tmp_path, monkeypatch):
+    from google.auth.exceptions import RefreshError
+    from app.db.sqlite_store import SQLiteStore
+    from app.services.gmail_service import (
+        GmailAuthError,
+        check_gmail_auth_status,
+        load_gmail_service,
+        send_approved_email,
+    )
+
+    creds_file = tmp_path / "gmail-oauth.json"
+    creds_file.write_text('{"installed":{}}', encoding="utf-8")
+    token_file = tmp_path / "gmail-token.json"
+
+    # Missing token returns not_configured and raises GmailAuthError
+    missing_status = check_gmail_auth_status(str(creds_file), str(token_file))
+    assert missing_status["connected"] is False
+    assert missing_status["status"] == "not_configured"
+
+    token_file.write_text(
+        '{"token":"old","refresh_token":"revoked","token_uri":"https://oauth2.googleapis.com/token","client_id":"cid","client_secret":"sec"}',
+        encoding="utf-8",
+    )
+
+    class _ExpiredCreds:
+        expired = True
+        valid = False
+        refresh_token = "revoked"
+        expiry = None
+
+        def refresh(self, request):
+            raise RefreshError("invalid_grant: Token has been expired or revoked.")
+
+    monkeypatch.setattr(
+        "google.oauth2.credentials.Credentials.from_authorized_user_file",
+        lambda path, scopes: _ExpiredCreds(),
+    )
+
+    status = check_gmail_auth_status(str(creds_file), str(token_file))
+    assert status["connected"] is False
+    assert status["status"] == "expired_or_revoked"
+    assert "invalid_grant" in status["message"]
+
+    try:
+        load_gmail_service(str(creds_file), str(token_file))
+        raise AssertionError("Expected GmailAuthError")
+    except GmailAuthError as exc:
+        assert "invalid_grant" in str(exc)
+
+    store = SQLiteStore(":memory:")
+    store.save_email_draft("JOB-AUTH1", "hr@acme.com", "Subject", "Body")
+    store.approve_email("JOB-AUTH1")
+
+    def failing_auth(*args):
+        raise GmailAuthError("Gmail OAuth token has expired or been revoked (invalid_grant).")
+
+    res = send_approved_email(store, "JOB-AUTH1", dry_run=False, gmail_send_fn=failing_auth)
+    assert res["status"] == "send_failed"
+    assert res["error_code"] == "gmail_auth_required"
+    # Auth failure before send must NOT lock into SEND_FAILED_LOCKED
+    assert store.get_email_approval("JOB-AUTH1")["approval_status"] == "APPROVED"
+
+    # Once re-authorized, retrying send succeeds cleanly
+    res_ok = send_approved_email(store, "JOB-AUTH1", dry_run=False, gmail_send_fn=lambda *a: "msg-after-reauth")
+    assert res_ok["status"] == "sent"
+    assert res_ok["gmail_message_id"] == "msg-after-reauth"
+    store.close()
+
+
+def test_gmail_status_and_test_send_auth_error_endpoints(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    from app.services.gmail_service import GmailAuthError
+
+    monkeypatch.setattr("app.main.settings.dry_run_emails", False)
+    monkeypatch.setattr("app.main.settings.gmail_credentials_path", str(tmp_path / "gmail-oauth.json"))
+    monkeypatch.setattr(
+        "app.main.check_gmail_auth_status",
+        lambda creds: {"connected": False, "status": "expired_or_revoked", "message": "Token expired"},
+    )
+
+    def raise_auth(*args, **kwargs):
+        raise GmailAuthError("Gmail OAuth token expired (invalid_grant).")
+
+    monkeypatch.setattr("app.main.send_gmail_message", raise_auth)
+
+    client = TestClient(app_main.app)
+    status_resp = client.get("/api/gmail/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["status"] == "expired_or_revoked"
+
+    send_resp = client.post("/api/gmail/test-send")
+    assert send_resp.status_code == 401
+    assert "invalid_grant" in send_resp.json()["detail"]
+
+
+def test_auth_gmail_script_resolves_oauth_path(tmp_path, monkeypatch):
+    from scripts import auth_gmail
+
+    oauth_file = tmp_path / "custom-oauth.json"
+    oauth_file.write_text('{"installed":{}}', encoding="utf-8")
+    assert auth_gmail._resolve_oauth_credentials_path(str(oauth_file)) == oauth_file
+
+    empty_cwd = tmp_path / "empty"
+    empty_cwd.mkdir()
+    fake_backend = tmp_path / "repo" / "backend"
+    fake_backend.mkdir(parents=True)
+    root_oauth = tmp_path / "repo" / "gmail-oauth.json"
+    root_oauth.write_text('{"installed":{}}', encoding="utf-8")
+    monkeypatch.setattr(auth_gmail, "BACKEND_DIR", fake_backend)
+    monkeypatch.chdir(empty_cwd)
+    assert auth_gmail._resolve_oauth_credentials_path("") == root_oauth

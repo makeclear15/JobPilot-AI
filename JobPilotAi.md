@@ -207,6 +207,8 @@ Every discovered or manually submitted job flows through one shared pipeline:
    - `handle_telegram_callback_data()` (via webhook `/webhooks/telegram` or polling) uses per-job locking (`_get_cb_lock`) so double-taps cannot send twice.
 3. **Gmail Send (`gmail_service.py`)**:
    - `send_approved_email()` verifies `approval_status == "APPROVED"` and checks `gmail_message_id` idempotency lock, attaches `RESUME_PDF_PATH` + cover letter PDF (renamed in MIME header to `Dinesh_Cover_letter.pdf`), and sends via Gmail OAuth2 (unless `DRY_RUN_EMAILS=true`).
+   - OAuth token/refresh errors (`invalid_grant` / missing token) raise `GmailAuthError` before any Gmail send request is made, returning `error_code: "gmail_auth_required"` without locking the approval as `SEND_FAILED_LOCKED`.
+   - `GET /api/gmail/status` reports live Gmail OAuth token health (`ok`, `expired_or_revoked`, `not_configured`); `backend/scripts/auth_gmail.py` uses `access_type="offline", prompt="consent"` and prints `GMAIL_TOKEN_B64` for Render updates.
    - Updates `application_tracking` and syncs to Google Sheets (`sheets_tracker.py`).
 
 ### 5.5 Database Schema (`sqlite_store.py` & `postgres_store.py`)
